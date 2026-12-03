@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>TinyGPUCompat</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.buyddy.TinyGPUCompat</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>TinyGPUCompat</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.3.2</string>
+	<key>CFBundleVersion</key>
+	<string>1.3.2</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>TinyGPUCompat</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.buyddy.TinyGPUCompat</string>
+			<key>IOClass</key>
+			<string>TinyGPUCompat</string>
+			<key>IOMatchCategory</key>
+			<string>TinyGPUCompat</string>
+			<!-- GeForce RTX 30/40/50 IDs from NVIDIA Linux 580.95.05 supportedchips.html. -->
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x220310de 0x220410de 0x220610de 0x220710de 0x220810de 0x220a10de 0x221610de 0x241410de 0x242010de 0x246010de 0x248210de 0x248410de 0x248610de 0x248710de 0x248810de 0x248910de 0x249c10de 0x249d10de 0x24a010de 0x24c710de 0x24c910de 0x24dc10de 0x24dd10de 0x24e010de 0x250310de 0x250410de 0x250710de 0x250810de 0x252010de 0x252110de 0x252310de 0x254410de 0x256010de 0x256310de 0x258210de 0x258410de 0x25a010de 0x25a210de 0x25a510de 0x25ab10de 0x25ac10de 0x25e010de 0x25e210de 0x25e510de 0x25ec10de 0x268410de 0x268510de 0x268910de 0x270210de 0x270410de 0x270510de 0x270910de 0x271710de 0x275710de 0x278210de 0x278310de 0x278610de 0x278810de 0x27a010de 0x27e010de 0x280310de 0x280510de 0x280810de 0x282010de 0x282210de 0x286010de 0x288210de 0x28a010de 0x28a110de 0x28a310de 0x28e010de 0x28e110de 0x28e310de 0x2b8510de 0x2b8710de 0x2b8c10de 0x2c0210de 0x2c0510de 0x2c1810de 0x2c1910de 0x2c5810de 0x2c5910de 0x2d0410de 0x2d0510de 0x2d1810de 0x2d1910de 0x2d5810de 0x2d5910de 0x2d8310de 0x2d9810de 0x2dd810de 0x2f0410de 0x2f1810de 0x2f5810de</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOUserClientClass</key>
+			<string>TinyGPUCompatUserClient</string>
+		</dict>
+		<key>TinyGPUNoFB</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.buyddy.TinyGPUCompat</string>
+			<key>IOClass</key>
+			<string>TinyGPUNoFB</string>
+			<key>IOMatchCategory</key>
+			<string>IOFramebuffer</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x220310de 0x220410de 0x220610de 0x220710de 0x220810de 0x220a10de 0x221610de 0x241410de 0x242010de 0x246010de 0x248210de 0x248410de 0x248610de 0x248710de 0x248810de 0x248910de 0x249c10de 0x249d10de 0x24a010de 0x24c710de 0x24c910de 0x24dc10de 0x24dd10de 0x24e010de 0x250310de 0x250410de 0x250710de 0x250810de 0x252010de 0x252110de 0x252310de 0x254410de 0x256010de 0x256310de 0x258210de 0x258410de 0x25a010de 0x25a210de 0x25a510de 0x25ab10de 0x25ac10de 0x25e010de 0x25e210de 0x25e510de 0x25ec10de 0x268410de 0x268510de 0x268910de 0x270210de 0x270410de 0x270510de 0x270910de 0x271710de 0x275710de 0x278210de 0x278310de 0x278610de 0x278810de 0x27a010de 0x27e010de 0x280310de 0x280510de 0x280810de 0x282010de 0x282210de 0x286010de 0x288210de 0x28a010de 0x28a110de 0x28a310de 0x28e010de 0x28e110de 0x28e310de 0x2b8510de 0x2b8710de 0x2b8c10de 0x2c0210de 0x2c0510de 0x2c1810de 0x2c1910de 0x2c5810de 0x2c5910de 0x2d0410de 0x2d0510de 0x2d1810de 0x2d1910de 0x2d5810de 0x2d5910de 0x2d8310de 0x2d9810de 0x2dd810de 0x2f0410de 0x2f1810de 0x2f5810de</string>
+			<key>IOProbeScore</key>
+			<integer>30000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>2.9</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>19.0.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>19.0.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>19.0.0</string>
+	</dict>
+	<key>OSBundleRequired</key>
+	<string>Root</string>
+</dict>
+</plist>

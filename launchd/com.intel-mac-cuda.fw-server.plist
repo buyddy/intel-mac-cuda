@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.intel-mac-cuda.fw-server</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/tinygpu-fw-server</string>
+		<string>--launch</string>
+		<string>--wait-existing</string>
+		<string>--power</string>
+		<string>default</string>
+		<string>/tmp/tinygpu-fw.sock</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>TINYNV_FW_DIR</key>
+		<string>/usr/local/share/tinygpu-fw/firmware</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>__HOME__/Library/Logs/intel-mac-cuda/fw-server.log</string>
+	<key>StandardErrorPath</key>
+	<string>__HOME__/Library/Logs/intel-mac-cuda/fw-server.log</string>
+</dict>
+</plist>
