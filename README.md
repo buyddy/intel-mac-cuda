@@ -1,6 +1,6 @@
 # CUDA on Intel Mac
 
-Run local inference on NVIDIA GeForce RTX GPUs in Intel Macs and Hackintoshes. The driver kit includes a prebuilt kernel extension and a user-space firmware server. The bundled Intel macuda fork builds the CUDA backend for llama.cpp or whisper.cpp.
+Run local AI on NVIDIA GeForce RTX GPUs in Intel Macs and Hackintoshes. The driver kit includes a prebuilt kernel extension, a user-space firmware server, and the Intel macuda fork for building llama.cpp for language models and whisper.cpp for transcription. Stable Diffusion image generation via stable-diffusion.cpp is an additional integration target. [Upstream macuda integration](https://github.com/Davinchy/macuda#image-generation)
 
 **[Download the driver ZIP](https://github.com/buyddy/intel-mac-cuda/releases/latest/download/intel-mac-cuda-driver.zip)** · [Installation guide](docs/kext-install.md) · [Build guide](docs/build-llama-cpp.md)
 
