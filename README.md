@@ -76,3 +76,7 @@ The output is `dist/intel-mac-cuda-driver.zip`. The build packages the driver bi
 The original project code is [MIT](LICENSE). Davinchy's macuda and the tinygrad-derived portions of libtinynv retain their upstream MIT copyright and license notices. TinyGPU provided the original macOS GPU access work. [macuda and tinygrad notices](vendor/macuda/NOTICE)
 
 NVIDIA firmware and the CUDA Toolkit are obtained separately under their respective terms. [NVIDIA firmware license](https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/refs/tags/20250917/LICENCE.nvidia)
+
+## Development tools
+
+Developed with AI-assisted coding and debugging using OpenAI Codex, Anthropic Claude, and Google Antigravity.
