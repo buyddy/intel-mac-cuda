@@ -28,6 +28,7 @@
 #define FW_RM_CAP_DIRECT_DOORBELL (1ull << 3)
 #define FW_RM_CAP_POWER_TEXT      (1ull << 4) /* RM_CMD_POWER_GET returns fw_rm_power_get_resp_t */
 #define FW_RM_CAP_MULTI_CLIENT    (1ull << 5) /* concurrent compute sessions are enabled */
+#define FW_RM_CAP_POWER_LIMIT     (1ull << 6) /* RM_CMD_POWER_SET/GET accept the watt-limit selectors */
 
 /* RM_CMD_VRAM_ALLOC flags */
 #define FW_RM_VRAM_CONTIG   (1ull << 0)
@@ -78,11 +79,11 @@ enum {
   RM_CMD_SENSORS_READ  = 0x41,
   RM_CMD_GSP_INFO      = 0x42, /* optional GSP-backend diagnostic info */
   RM_CMD_POWER_GET     = 0x43, /* query power/thermal/clocks and active power mode */
-  RM_CMD_POWER_SET     = 0x44, /* set power mode (a0 = mode, a1 = power_limit_mw or 0) */
+  RM_CMD_POWER_SET     = 0x44, /* set power mode or watt limit (a2 = FW_RM_POWER_SET_*) */
   RM_CMD_VRAM_WRITE    = 0x50,
 };
 
-/* RM_CMD_POWER_SET modes (a0 = mode, a1 = power_limit_mw or 0). */
+/* RM_CMD_POWER_SET modes (a2 = FW_RM_POWER_SET_MODE, a0 = mode, a1 = 0). */
 enum {
   FW_RM_POWER_MODE_DEFAULT = 0,
   FW_RM_POWER_MODE_LIMIT   = 1,
@@ -92,6 +93,16 @@ enum {
 /* RM_CMD_POWER_GET request a0 selector (for v1 clients; v2+ always returns fw_rm_power_get_resp_t). */
 #define FW_RM_POWER_GET_LEGACY 0u
 #define FW_RM_POWER_GET_EXT    1u
+#define FW_RM_POWER_GET_LIMITS 2u /* returns fw_rm_power_limits_resp_t (servers with FW_RM_CAP_POWER_LIMIT) */
+
+/* RM_CMD_POWER_SET a2 selector. Responses: MODE r0/r1 = read-back modes; LIMIT r0 = requested mW
+ * (0 = default), r1 = default mW. */
+#define FW_RM_POWER_SET_MODE  0u /* a0 = FW_RM_POWER_MODE_*, a1 = 0 */
+#define FW_RM_POWER_SET_LIMIT 1u /* a0 = 0, a1 = board power limit in milliwatts, 0 restores the default */
+
+/* fw_rm_power_limits_resp_t.flags bits */
+#define FW_RM_POWER_LIMIT_FLAG_RANGE_VALID   (1u << 0) /* min_mw / default_mw / max_mw were read from firmware */
+#define FW_RM_POWER_LIMIT_FLAG_ENFORCED_VALID (1u << 1) /* enforced_mw is a live firmware reading */
 
 /* fw_rm_power_get_resp_t.flags bits */
 #define FW_RM_POWER_FLAG_READBACK_VALID (1u << 0) /* firmware GET_CONTROL read-back succeeded */
@@ -286,6 +297,16 @@ typedef struct {
   char     mode_text[96];         /* NUL-terminated human-readable mode status */
 } fw_rm_power_get_resp_t;
 _Static_assert(sizeof(fw_rm_power_get_resp_t) == 168, "fw_rm_power_get_resp_t size");
+
+typedef struct {
+  uint32_t requested_mw;  /* limit requested through the server, 0 = firmware default */
+  uint32_t enforced_mw;   /* limit the firmware currently enforces (FW_RM_POWER_LIMIT_FLAG_ENFORCED_VALID) */
+  uint32_t default_mw;    /* board default limit */
+  uint32_t min_mw;        /* lowest accepted limit */
+  uint32_t max_mw;        /* highest accepted limit */
+  uint32_t flags;         /* FW_RM_POWER_LIMIT_FLAG_* */
+} fw_rm_power_limits_resp_t;
+_Static_assert(sizeof(fw_rm_power_limits_resp_t) == 24, "fw_rm_power_limits_resp_t size");
 
 typedef struct {
   uint64_t free_heap;

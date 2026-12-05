@@ -1008,6 +1008,19 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
   }
 
   case RM_CMD_POWER_GET: {
+    if (req->a0 == FW_RM_POWER_GET_LIMITS) {
+      fw_rm_power_limits_resp_t pl;
+      int rc = fw_core_fill_power_limits(s->core, &pl);
+      if (rc != FW_RM_OK) return set_err(resp, rc, "GPU not ready", resp_payload, resp_buf_cap);
+      if (resp_buf_cap < sizeof(pl)) {
+        return set_err(resp, FW_RM_ERR_NOBUFS, "response buffer too small", resp_payload, resp_buf_cap);
+      }
+      memcpy(resp_payload, &pl, sizeof(pl));
+      resp->payload_len = sizeof(pl);
+      resp->r0 = pl.requested_mw;
+      resp->r1 = pl.enforced_mw;
+      return 0;
+    }
     fw_rm_power_get_resp_t pg;
     int rc = fw_core_fill_power_get(s->core, &pg);
     if (rc != FW_RM_OK) {
@@ -1032,11 +1045,23 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
   }
 
   case RM_CMD_POWER_SET: {
-    if (req->a1 != 0) {
-      return set_err(resp, FW_RM_ERR_UNSUPPORTED, "watts not supported", resp_payload, resp_buf_cap);
+    if (req->a2 == FW_RM_POWER_SET_LIMIT) {
+      if (req->a0 != 0 || req->a1 > UINT32_MAX) {
+        return set_err(resp, FW_RM_ERR_INVALID, "invalid power limit request", resp_payload, resp_buf_cap);
+      }
+      int rc = fw_core_power_limit_set(s->core, (uint32_t)req->a1);
+      if (rc != FW_RM_OK) {
+        return set_err(resp, rc, tinynv_last_error(), resp_payload, resp_buf_cap);
+      }
+      resp->r0 = s->core->power_limit_mw;
+      resp->r1 = s->core->power_limit_default_mw;
+      return 0;
     }
-    if (req->a2 != 0) {
-      return set_err(resp, FW_RM_ERR_INVALID, "reserved power_set argument must be 0", resp_payload, resp_buf_cap);
+    if (req->a2 != FW_RM_POWER_SET_MODE) {
+      return set_err(resp, FW_RM_ERR_INVALID, "unknown power_set selector", resp_payload, resp_buf_cap);
+    }
+    if (req->a1 != 0) {
+      return set_err(resp, FW_RM_ERR_INVALID, "a mode change takes no power limit", resp_payload, resp_buf_cap);
     }
     if (req->a0 > FW_RM_POWER_MODE_LOCK) {
       return set_err(resp, FW_RM_ERR_INVALID, "invalid power mode", resp_payload, resp_buf_cap);

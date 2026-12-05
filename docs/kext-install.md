@@ -78,25 +78,32 @@ After installing the firmware server, enter the kit’s `macuda/` folder to buil
 Run these commands as your login user. The installer registers the service with launchd. The `status` subcommand connects to the running service.
 
 ```sh
-tinygpu-fw-server --list-cards                         # PCI devices attached to TinyGPUCompat
+tinygpu-fw-server --list-cards                         # Cards with their card0/card1 names, GPU and socket
 tinygpu-fw-server status                               # GPU, firmware, VRAM, temperature, power, and clocks
 tinygpu-fw-server status --json                        # Machine-readable status
 tinygpu-fw-server status --power-get                   # Current power mode and firmware readback
-tinygpu-fw-server status --sock /tmp/tinygpu-fw.sock.1  # Status for the second card, if present
+tinygpu-fw-server status card1                         # Status for the second card (CUDA1), if present
 tinygpu-fw-server status --help                        # Status options
+tinygpu-fw-server --version                            # Firmware server version and build
 ```
 
 If `tinygpu-fw-server` is missing from your shell's PATH, use `/usr/local/bin/tinygpu-fw-server`. The default socket is `/tmp/tinygpu-fw.sock`. If the service does not answer, check `launchctl print "gui/$(id -u)/com.intel-mac-cuda.fw-server"` and `~/Library/Logs/intel-mac-cuda/fw-server.log`.
 
-### Change the power mode while the service is running
+### Change power settings while the service is running
+
+`status` only displays information. Use `set` to change the power limit or power mode:
 
 ```sh
-tinygpu-fw-server status --power limit    # Request the card's firmware-defined rated-TDP limit
-tinygpu-fw-server status --power lock     # Request the firmware's rated-TDP lock mode
-tinygpu-fw-server status --power default  # Restore the default mode
+tinygpu-fw-server set --power-limit 300      # Set every card's power limit to 300 W
+tinygpu-fw-server set card1 --power-limit 250  # Set only the second card (CUDA1)
+tinygpu-fw-server set --power-limit default  # Restore the board's default limit
+tinygpu-fw-server set --power limit          # Request the card's firmware-defined rated-TDP limit
+tinygpu-fw-server set --power lock           # Request the firmware's rated-TDP lock mode
+tinygpu-fw-server set --power default        # Restore the default mode
+tinygpu-fw-server status --power-get         # Show power, the limit and its supported range
 ```
 
-Add `--sock PATH` to target a specific card. The service accepts the three named modes. Firmware can report a request as unconfirmed even after accepting it. Use `status --power-get --json` to see the reported mode and confirmation state. Live changes apply to the running worker. A service restart uses its configured startup mode.
+Name a card (`card0`, `card1`, ...) to change only that card; without a name, `set` and `status` cover every card. Card numbers match CUDA device numbers. The power limit works like `nvidia-smi -pl`, and each card checks the value against its own range. The server refuses a value outside the card's supported range, which `status` shows (100-385 W on an RTX 3090). The firmware can report a mode request as unconfirmed even after accepting it. Use `status --power-get --json` to see the reported mode and confirmation state. Live changes apply to the running worker. A service restart uses its configured startup settings, and a clean shutdown restores the defaults.
 
 ### Set startup options
 
@@ -105,6 +112,7 @@ For the installed service, edit the `ProgramArguments` array in `~/Library/Launc
 | Option | Effect |
 | --- | --- |
 | `--power default\|limit\|lock` | Sets the initial power mode. The installer uses `default`. |
+| `--power-limit WATTS` | Sets the initial board power limit for every card, for example `300`. A card that cannot accept the value keeps its default. Omit it to keep each card's default. |
 | `--max-clients N` | Sets the number of concurrent compute jobs per card, from 1 to 8. The default is 4. |
 | `--client-vram-mib N` | Caps VRAM allocations per compute client in MiB. Omit it to leave the cap unset. |
 | `--no-publish-ioreg` | Turns off IORegistry telemetry used by SwiftBar. Publishing is enabled by default. |

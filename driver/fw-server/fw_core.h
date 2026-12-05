@@ -39,6 +39,10 @@ typedef struct {
   uint32_t     power_status_output;   /* last RATED_TDP_GET_STATUS arbitrated output */
   uint32_t     power_status_vpstate;  /* last RATED_TDP_GET_STATUS outputVPstate */
   int          power_readback_valid;  /* bit 0: GET_CONTROL valid, bit 1: GET_STATUS valid */
+  uint32_t     power_limit_mw;        /* requested board power limit in mW, 0 = firmware default */
+  uint32_t     power_limit_default_mw; /* board limits read from firmware at boot, 0 = unknown */
+  uint32_t     power_limit_min_mw;
+  uint32_t     power_limit_max_mw;
 } fw_core_t;
 
 /* Boot GPU, GSP-RM, golden context, WPR2 check, bar_vis pool, and sensors over an opened plat. */
@@ -76,7 +80,10 @@ void fw_core_power_mode_text(const fw_core_t *core, char *buf, size_t cap);
 /* Apply rated-TDP power mode (FW_RM_POWER_MODE_*); succeeds when SET_CONTROL succeeds. */
 int fw_core_power_set(fw_core_t *core, int mode, uint32_t *ctrl_input_out, uint32_t *status_output_out);
 
-/* Apply configured/persisted startup power mode after GSP boot (logs if unconfirmed). */
+/* Set the board power limit in milliwatts (0 restores the firmware default). */
+int fw_core_power_limit_set(fw_core_t *core, uint32_t mw);
+
+/* Apply configured/persisted startup power mode and power limit after GSP boot (logs if unconfirmed). */
 int fw_core_apply_startup_power(fw_core_t *core);
 
 /* Read back RATED_TDP GET_CONTROL / GET_STATUS without modifying the setting. */
@@ -88,5 +95,6 @@ int fw_core_fill_mem_info(fw_core_t *core, fw_rm_mem_info_resp_t *mi);
 int fw_core_fill_gsp_info(fw_core_t *core, fw_rm_gsp_info_resp_t *gi);
 int fw_core_fill_sensors(fw_core_t *core, fw_rm_sensors_resp_t *sr);
 int fw_core_fill_power_get(fw_core_t *core, fw_rm_power_get_resp_t *pg);
+int fw_core_fill_power_limits(fw_core_t *core, fw_rm_power_limits_resp_t *pl);
 
 #endif /* FW_CORE_H */

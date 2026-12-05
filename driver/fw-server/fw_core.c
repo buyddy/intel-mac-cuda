@@ -180,6 +180,7 @@ static void reset_core_preserving_state(fw_core_t *core) {
   uint64_t saved_client_vram_limit = core->client_vram_limit;
   int saved_power_mode = core->power_mode;
   int saved_power_explicit = core->power_explicit;
+  uint32_t saved_power_limit = core->power_limit_mw;
   memset(core, 0, sizeof(*core));
   core->reset_count = saved_resets;
   core->boot_count = saved_boots;
@@ -187,7 +188,10 @@ static void reset_core_preserving_state(fw_core_t *core) {
   core->client_vram_limit = saved_client_vram_limit;
   core->power_mode = saved_power_mode;
   core->power_explicit = saved_power_explicit;
+  core->power_limit_mw = saved_power_limit;
 }
+
+static void power_limits_query(fw_core_t *core);
 
 /* Direct platform backend: the fw-server owns the device and platform DMA pool. */
 int fw_core_boot(fw_core_t *core, fw_plat_t *plat) {
@@ -271,6 +275,9 @@ static int fw_core_boot_rest(fw_core_t *core, fw_plat_t *plat) {
   } else {
     fw_plat_log(plat, FW_LOG_INFO, "sensors armed (RUSD polling at 1000 ms)");
   }
+
+  /* Read the board power limit range before any limit is applied. */
+  power_limits_query(core);
 
   /* Apply configured or persisted power mode after GSP boot (and on recovery reboots). */
   if (fw_core_apply_startup_power(core)) {
@@ -361,6 +368,14 @@ static int fw_core_shutdown_impl(fw_core_t *core, int reset_power) {
         if (prc != FW_RM_OK) {
           fw_plat_log(core->plat, FW_LOG_WARN, "power reset to default on shutdown failed (tnrm=%d)", prc);
           core->power_mode = FW_RM_POWER_MODE_DEFAULT;
+        }
+      }
+      if (reset_power && core->power_limit_mw && !g->mm.wedged) {
+        int lrc = fw_core_power_limit_set(core, 0);
+        if (lrc != FW_RM_OK) {
+          fw_plat_log(core->plat, FW_LOG_WARN, "power limit reset to default on shutdown failed (tnrm=%d: %s)",
+                      lrc, tinynv_last_error());
+          core->power_limit_mw = 0;
         }
       }
       if (tinynv_gpu_unload(g)) {
@@ -603,8 +618,25 @@ int fw_core_power_set(fw_core_t *core, int mode, uint32_t *ctrl_input_out, uint3
   return FW_RM_OK;
 }
 
+static int apply_startup_mode(fw_core_t *core);
+
 int fw_core_apply_startup_power(fw_core_t *core) {
   if (!core) return -1;
+  if (apply_startup_mode(core)) return -1;
+  if (core->power_limit_mw) {
+    uint32_t want = core->power_limit_mw;
+    int lrc = fw_core_power_limit_set(core, want);
+    if (lrc != FW_RM_OK) {
+      /* Not fatal: the card keeps its default limit and status reports no requested limit. */
+      fw_plat_log(core->plat, FW_LOG_ERR, "startup power limit %.1f W rejected (tnrm=%d: %s); keeping the default",
+                  want / 1000.0, lrc, tinynv_last_error());
+      core->power_limit_mw = 0;
+    }
+  }
+  return 0;
+}
+
+static int apply_startup_mode(fw_core_t *core) {
   if (core->power_mode == FW_RM_POWER_MODE_DEFAULT && !core->power_explicit) return 0;
 
   int prc = fw_core_power_set(core, core->power_mode, NULL, NULL);
@@ -623,6 +655,96 @@ int fw_core_apply_startup_power(fw_core_t *core) {
                 mode_text);
   }
   return 0;
+}
+
+/*
+ * Board power limit (the value `nvidia-smi -pl` sets).
+ *
+ * These PMGR controls are not in NVIDIA's public headers. The command IDs and parameter layouts were captured from
+ * `nvidia-smi -q -d POWER` and `nvidia-smi -pl 250|300|350` on Linux with an RTX 3090 (GA102):
+ *   - FW_PMGR_CTRL_POLICY_INFO returns a policy table; the board policy carries {min, default, max} in mW
+ *     (100000 / 350000 / 385000 on that card, at byte offset 0x228 of 8620).
+ *   - FW_PMGR_CTRL_SET_LIMIT takes {FW_PMGR_LIMIT_INPUT, limit_mw, 0}; only limit_mw changed between captures.
+ * The enforced limit is read back from the RUSD shared page (powerLimitGpu.enforcedmW), as nvidia-smi does.
+ */
+#define FW_PMGR_CTRL_POLICY_INFO  0x2080a618u
+#define FW_PMGR_POLICY_INFO_SIZE  8620u
+#define FW_PMGR_CTRL_SET_LIMIT    0x2080e61eu
+#define FW_PMGR_LIMIT_INPUT       0x0000fe01u
+#define FW_PMGR_LIMIT_FLOOR_MW    10000u   /* plausibility bounds for locating {min, default, max} */
+#define FW_PMGR_LIMIT_CEIL_MW     1500000u
+
+typedef struct {
+  uint32_t input;     /* FW_PMGR_LIMIT_INPUT, as sent by nvidia-smi */
+  uint32_t limit_mw;
+  uint32_t reserved;  /* 0 */
+} fw_pmgr_set_limit_t;
+_Static_assert(sizeof(fw_pmgr_set_limit_t) == 12, "fw_pmgr_set_limit_t size");
+
+/* Locate the board policy's {min, default, max} triple. Accept it only when exactly one plausible triple exists. */
+static void power_limits_query(fw_core_t *core) {
+  core->power_limit_default_mw = core->power_limit_min_mw = core->power_limit_max_mw = 0;
+  uint32_t *info = calloc(1, FW_PMGR_POLICY_INFO_SIZE);
+  if (!info) return;
+  uint32_t rm_st = 0;
+  if (tinynv_gsp_rm_control_as(&core->gpu, TINYNV_RM_PRIV_ROOT, core->gpu.gsp.subdevice, FW_PMGR_CTRL_POLICY_INFO,
+                               info, FW_PMGR_POLICY_INFO_SIZE, &rm_st) || rm_st != 0) {
+    fw_plat_log(core->plat, FW_LOG_WARN, "power limit range unavailable (policy info rm_status=%#x)", rm_st);
+    free(info);
+    return;
+  }
+  size_t words = FW_PMGR_POLICY_INFO_SIZE / 4u, found = 0, at = 0;
+  for (size_t i = 0; i + 2 < words; i++) {
+    uint32_t lo = info[i], def = info[i + 1], hi = info[i + 2];
+    if (lo >= FW_PMGR_LIMIT_FLOOR_MW && lo < def && def <= hi && hi <= FW_PMGR_LIMIT_CEIL_MW) {
+      if (!found++) at = i;
+    }
+  }
+  if (found == 1) {
+    core->power_limit_min_mw = info[at];
+    core->power_limit_default_mw = info[at + 1];
+    core->power_limit_max_mw = info[at + 2];
+    fw_plat_log(core->plat, FW_LOG_INFO, "power limit range: %.1f-%.1f W, default %.1f W (policy info +%#zx)",
+                core->power_limit_min_mw / 1000.0, core->power_limit_max_mw / 1000.0,
+                core->power_limit_default_mw / 1000.0, at * 4u);
+  } else {
+    fw_plat_log(core->plat, FW_LOG_WARN, "power limit range not identified (%zu candidates in policy info)", found);
+  }
+  free(info);
+}
+
+int fw_core_power_limit_set(fw_core_t *core, uint32_t mw) {
+  if (!core || !core->opened || !core->gpu.gsp.up) {
+    (void)tinynv_fail("GPU firmware is not active");
+    return FW_RM_ERR_STATE;
+  }
+  uint32_t target = mw ? mw : core->power_limit_default_mw;
+  if (!target) {
+    if (!core->power_limit_mw) return FW_RM_OK; /* nothing was changed, so the default is in effect */
+    (void)tinynv_fail("board default power limit unknown; restart the server to restore it");
+    return FW_RM_ERR_UNSUPPORTED;
+  }
+  if (core->power_limit_min_mw && core->power_limit_max_mw &&
+      (target < core->power_limit_min_mw || target > core->power_limit_max_mw)) {
+    (void)tinynv_fail("power limit %.1f W is outside the supported range %.1f-%.1f W", target / 1000.0,
+                      core->power_limit_min_mw / 1000.0, core->power_limit_max_mw / 1000.0);
+    return FW_RM_ERR_INVALID;
+  }
+
+  fw_pmgr_set_limit_t p = {.input = FW_PMGR_LIMIT_INPUT, .limit_mw = target, .reserved = 0};
+  uint32_t rm_st = 0;
+  if (tinynv_gsp_rm_control_as(&core->gpu, TINYNV_RM_PRIV_ROOT, core->gpu.gsp.subdevice, FW_PMGR_CTRL_SET_LIMIT,
+                               &p, sizeof(p), &rm_st)) {
+    return FW_RM_ERR_IO;
+  }
+  if (rm_st != 0) {
+    (void)tinynv_fail("firmware rejected power limit %.1f W (rm_status=%#x)", target / 1000.0, rm_st);
+    return fw_rm_status_to_tnrm(rm_st);
+  }
+  core->power_limit_mw = mw;
+  fw_plat_log(core->plat, FW_LOG_INFO, "power limit set to %.1f W%s", target / 1000.0,
+              mw ? "" : " (default)");
+  return FW_RM_OK;
 }
 
 static uint32_t map_throttle_mask(uint32_t rm_mask) {
@@ -660,7 +782,7 @@ int fw_core_fill_hello(const fw_core_t *core, uint32_t session_seq, fw_rm_hello_
   hr->die_geom[3] = core->max_warps_per_sm;
   hr->mmu_ver = (uint32_t)d->mmu_ver;
   hr->session_seq = session_seq;
-  hr->caps_mask = FW_RM_CAP_SYSMEM_CMD | FW_RM_CAP_SYSMEM_GPFIFO | FW_RM_CAP_POWER_TEXT;
+  hr->caps_mask = FW_RM_CAP_SYSMEM_CMD | FW_RM_CAP_SYSMEM_GPFIFO | FW_RM_CAP_POWER_TEXT | FW_RM_CAP_POWER_LIMIT;
   if (core->max_clients > 1) hr->caps_mask |= FW_RM_CAP_MULTI_CLIENT;
   snprintf(hr->fw_ver, sizeof(hr->fw_ver), "%s", TINYNV_FW_VER);
   snprintf(hr->chip_name, sizeof(hr->chip_name), "%s", d->chip_name);
@@ -760,6 +882,22 @@ int fw_core_fill_power_get(fw_core_t *core, fw_rm_power_get_resp_t *pg) {
   pg->readback_mode = core_power_readback_mode(core);
   pg->flags = core_power_flags(core, pg->readback_mode);
   fw_core_power_mode_text(core, pg->mode_text, sizeof(pg->mode_text));
+  return FW_RM_OK;
+}
+
+int fw_core_fill_power_limits(fw_core_t *core, fw_rm_power_limits_resp_t *pl) {
+  if (!core || !core->booted || !pl) return FW_RM_ERR_STATE;
+  memset(pl, 0, sizeof(*pl));
+  pl->requested_mw = core->power_limit_mw;
+  pl->default_mw = core->power_limit_default_mw;
+  pl->min_mw = core->power_limit_min_mw;
+  pl->max_mw = core->power_limit_max_mw;
+  if (pl->min_mw && pl->max_mw) pl->flags |= FW_RM_POWER_LIMIT_FLAG_RANGE_VALID;
+  fw_rm_sensors_resp_t sr;
+  if (fw_core_fill_sensors(core, &sr) == FW_RM_OK && (sr.valid_mask & FW_RM_SENS_POWER_LIMIT)) {
+    pl->enforced_mw = sr.power_limit_mw;
+    pl->flags |= FW_RM_POWER_LIMIT_FLAG_ENFORCED_VALID;
+  }
   return FW_RM_OK;
 }
 

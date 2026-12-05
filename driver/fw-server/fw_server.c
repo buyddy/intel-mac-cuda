@@ -256,6 +256,19 @@ static fw_rm_resp_t monitor_request(fw_core_t *core, fw_conn_t *c, void *resp_bu
       break;
     }
     case RM_CMD_POWER_GET: {
+      if (req.a0 == FW_RM_POWER_GET_LIMITS) {
+        fw_rm_power_limits_resp_t pl;
+        int rc = fw_core_fill_power_limits(core, &pl);
+        if (rc != FW_RM_OK) {
+          mon_set_err(&resp, rc, "GPU not ready", resp_buf, FW_REPLY_PAYLOAD);
+        } else {
+          memcpy(resp_buf, &pl, sizeof(pl));
+          resp.payload_len = sizeof(pl);
+          resp.r0 = pl.requested_mw;
+          resp.r1 = pl.enforced_mw;
+        }
+        break;
+      }
       fw_rm_power_get_resp_t pg;
       int rc = fw_core_fill_power_get(core, &pg);
       if (rc != FW_RM_OK) {
@@ -563,9 +576,16 @@ static int launch_workers(int argc, char **argv, const char *sock, int list_only
     return 1;
   }
   if (list_only) {
-    for (size_t i = 0; i < count; i++) printf("%016" PRIx64 "\t%s\n", cards[i].id, cards[i].path);
+    fw_hw_card_t *hw = count ? calloc(count, sizeof(*hw)) : NULL;
+    if (count && !hw) {
+      free(cards);
+      return 1;
+    }
+    for (size_t i = 0; i < count; i++) hw[i] = (fw_hw_card_t){.id = cards[i].id, .path = cards[i].path};
+    int rc = fw_status_list_cards(sock, hw, count);
+    free(hw);
     free(cards);
-    return 0;
+    return rc;
   }
   if (!count) {
     free(cards);
@@ -676,11 +696,12 @@ static int parse_power_mode(const char *s, int *mode_out) {
   return -1;
 }
 
-static int run_boot_test(fw_plat_t *plat, int power_mode, int power_explicit) {
+static int run_boot_test(fw_plat_t *plat, int power_mode, int power_explicit, uint32_t power_limit_mw) {
   fw_core_t core;
   memset(&core, 0, sizeof(core));
   core.power_mode = power_mode;
   core.power_explicit = power_explicit;
+  core.power_limit_mw = power_limit_mw;
   int boot_rc = boot_core(&core, plat);
   int shut_rc = fw_core_shutdown(&core);
   plat->ops->close(plat);
@@ -726,15 +747,26 @@ static int parse_limit(const char *s, uint64_t max, uint64_t *out) {
 
 static void print_usage(FILE *fp, const char *prog) {
   fprintf(fp,
-          "usage: %s [--if-present] [--wait-existing] [--boot-test] [--max-clients N] [--client-vram-mib N]\n"
-          "          [--power default|limit|lock] [--[no-]publish-ioreg] [--sock PATH | SOCK_PATH]\n"
-          "          [--launch | --list-cards | --device-id HEX]\n"
+          "usage: %s --version\n"
+          "       %s [--if-present] [--wait-existing] [--boot-test] [--max-clients N] [--client-vram-mib N]\n"
+          "          [--power default|limit|lock] [--power-limit WATTS] [--[no-]publish-ioreg]\n"
+          "          [--sock PATH | SOCK_PATH] [--launch | --list-cards | --device-id HEX]\n"
           "          --max-clients allows 1-%u concurrent jobs per card (default %u)\n"
-          "       %s status|--status [--sock PATH] [--json] [--power default|limit|lock | --power-get]\n",
-          prog, FW_MAX_CLIENTS, FW_DEFAULT_CLIENTS, prog);
+          "       %s status [cardN] [--json] [--power-get] [--sock PATH]\n"
+          "       %s set [cardN] [--power default|limit|lock] [--power-limit WATTS|default] [--json] [--sock PATH]\n"
+          "          cardN is the CUDA ordinal (card0 = CUDA0); without it, status and set cover every card\n",
+          prog, prog, FW_MAX_CLIENTS, FW_DEFAULT_CLIENTS, prog, prog);
 }
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "version") == 0)) {
+    printf("tinygpu-fw-server %s (%s)\n", FW_SERVER_VERSION, tinynv_build_id());
+    return 0;
+  }
+  if (argc >= 2 && strcmp(argv[1], "set") == 0) {
+    argv[1] = argv[0];
+    return fw_set_main(argc - 1, argv + 1);
+  }
   int is_status = 0;
   if (argc >= 2 && strcmp(argv[1], "status") == 0) {
     is_status = 1;
@@ -771,6 +803,7 @@ int main(int argc, char **argv) {
   int boot_test = 0;
   int power_mode = FW_RM_POWER_MODE_DEFAULT;
   int power_explicit = 0;
+  uint32_t power_limit_mw = 0;
   int publish_ioreg = 1;
   uint64_t max_clients = FW_DEFAULT_CLIENTS;
   uint64_t client_vram_mib = 0;
@@ -836,6 +869,12 @@ int main(int argc, char **argv) {
         return 2;
       }
       power_explicit = 1;
+    } else if (!strcmp(argv[i], "--power-limit") || !strncmp(argv[i], "--power-limit=", 14)) {
+      const char *value = argv[i][13] == '=' ? argv[i] + 14 : (i + 1 < argc ? argv[++i] : NULL);
+      if (!value || fw_parse_watts(value, &power_limit_mw)) {
+        fprintf(stderr, "fw-server: --power-limit expects watts, e.g. 300\n");
+        return 2;
+      }
     } else if (!strcmp(argv[i], "--sock") && i + 1 < argc) {
       sock_path = argv[++i];
     } else if (argv[i][0] != '-') {
@@ -923,12 +962,13 @@ int main(int argc, char **argv) {
     fprintf(stderr, "fw-server: failed to open platform backend\n");
     return 1;
   }
-  if (boot_test) return run_boot_test(&plat, power_mode, power_explicit);
+  if (boot_test) return run_boot_test(&plat, power_mode, power_explicit, power_limit_mw);
 
   fw_core_t core;
   memset(&core, 0, sizeof(core));
   core.power_mode = power_mode;
   core.power_explicit = power_explicit;
+  core.power_limit_mw = power_limit_mw;
   core.max_clients = (uint32_t)max_clients;
   core.client_vram_limit = client_vram_mib << 20;
   int boot_rc = boot_core(&core, &plat);
@@ -963,8 +1003,12 @@ int main(int argc, char **argv) {
 
   fw_ioreg_pub_t *ioreg_pub = fw_ioreg_pub_open(&plat, publish_ioreg);
 
-  fprintf(stderr, "fw-server: listening on %s (GSP-RM booted, idle, power=%s, ioreg=%s, max-clients=%u)\n",
-          sock_path, pwr_text, fw_ioreg_pub_active(ioreg_pub) ? "on" : "off", core.max_clients);
+  char limit_text[32] = "default";
+  if (core.power_limit_mw) snprintf(limit_text, sizeof(limit_text), "%.1f W", core.power_limit_mw / 1000.0);
+
+  fprintf(stderr, "fw-server %s: listening on %s (GSP-RM booted, idle, power=%s, limit=%s, ioreg=%s, max-clients=%u)\n",
+          FW_SERVER_VERSION, sock_path, pwr_text, limit_text, fw_ioreg_pub_active(ioreg_pub) ? "on" : "off",
+          core.max_clients);
 
   int ready = 1;
   if (ready_fd >= 0) {
