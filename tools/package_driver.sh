@@ -2,12 +2,16 @@
 # Build a redistributable driver kit on macOS using Command Line Tools.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+version=$(cat "$repo/VERSION")
+case "$version" in
+  ''|*[!0-9.]*) echo 'VERSION must be a numeric release version.' >&2; exit 1 ;;
+esac
+name=intel-mac-cuda-driver-v$version
 work=$(mktemp -d "${TMPDIR:-/tmp}/imc-driver.XXXXXX")
 archive=
 trap 'rm -rf "$work"; if [ -n "$archive" ]; then rm -f "$archive"; fi' EXIT
 trap 'exit 1' HUP INT TERM
-name=intel-mac-cuda-driver
-kit=$work/$name
+kit=$work/intel-mac-cuda-driver
 cd "$repo"
 
 # Keep the kext builder's local build/ output isolated from developer builds.

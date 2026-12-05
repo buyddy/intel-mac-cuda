@@ -2,6 +2,8 @@
 
 From the extracted driver kit, enter the `macuda/` folder and run the commands there. From a Git checkout, run them from the checkout root. Both builds use the Intel macuda fork to link their ggml CUDA backend to the installed `tinygpu-fw-server`.
 
+For a prebuilt llama.cpp engine that works with this driver, see [llama-mc on GitHub](https://github.com/buyddy/llama-mc).
+
 ## Requirements
 
 - An Intel Mac or Hackintosh and an NVIDIA GPU supported by the driver. Build setup can run before installing the driver. To use the result, complete the [driver installation](../README.md) and confirm that `/usr/local/bin/tinygpu-fw-server status` sees the GPU.
