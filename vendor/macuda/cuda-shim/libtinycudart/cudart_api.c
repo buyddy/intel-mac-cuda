@@ -13,13 +13,16 @@
 #include "hostpool.h"
 // the header may rename these to versioned/per-thread variants; ggml's objects reference the plain names
 #undef cudaGetDeviceProperties
+#undef cudaLaunchKernel
 #undef cudaLaunchKernelExC
 #undef cudaMemcpyAsync
 #undef cudaMemcpy2DAsync
 #undef cudaMemsetAsync
 #undef cudaStreamSynchronize
+#undef cudaStreamQuery
 #undef cudaStreamWaitEvent
 #undef cudaEventRecord
+#undef cudaEventQuery
 #undef cudaMemcpyPeerAsync
 #undef cudaStreamBeginCapture
 
@@ -134,12 +137,78 @@ cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned flags) { (void)fla
 cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return E(cudaSuccess); } // the contract has no event destroy; a timeline value is a few bytes, kept for the process lifetime
 cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { _r=S(tinynv_event_record((tinynv_event_t)e, st(s))); } tinycudart_time_api(4, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventSynchronize(cudaEvent_t e) { tinycudart_capture_note("cudaEventSynchronize"); double _t0=tinycudart_now_ns(); cudaError_t _r; { tinycudart_count_sync(); TRACE("eventSynchronize %p", (void *)e); _r=S(tinynv_event_sync((tinynv_event_t)e)); } tinycudart_time_api(6, tinycudart_now_ns()-_t0); return _r; }
+cudaError_t cudaEventQuery(cudaEvent_t e) {
+  if (!e) return E(cudaErrorInvalidValue);
+  int complete = 0;
+  tinynv_status_t r = tinynv_event_query((tinynv_event_t)e, &complete);
+  if (r != TINYNV_OK) return S(r);
+  return complete ? E(cudaSuccess) : E(cudaErrorNotReady);
+}
+cudaError_t cudaStreamQuery(cudaStream_t s) {
+  tinynv_stream_t ts = st(s);
+  if (tinycudart_capturing_nv(ts)) return E(cudaErrorStreamCaptureUnsupported);
+  if (!tinynv_stream_needs_wait(ts)) {
+    tinynv_status_t r = tinynv_stream_flush(ts);
+    return S(r);
+  }
+  tinynv_event_t ev = NULL;
+  tinynv_status_t r = tinynv_event_create(tinycudart_device(), &ev);
+  if (r != TINYNV_OK) return S(r);
+  r = tinynv_event_record(ev, ts);
+  int complete = 0;
+  if (r == TINYNV_OK) r = tinynv_event_query(ev, &complete);
+  tinynv_event_destroy(ev);
+  if (r != TINYNV_OK) return S(r);
+  return complete ? E(cudaSuccess) : E(cudaErrorNotReady);
+}
 
 // --- copies and fills ---
 // cudaMemcpyDefault needs to know which side a pointer is on; the only host memory we can vouch for is the pinned pool
 static tinynv_status_t copy2d_kernel(tinynv_stream_t s, void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height);
+// A copy whose device side is host memory: refused here, with the caller's stack, instead of handed to the copy engine,
+// where a host address used as a GPU address is an mmu fault gsp-rm reports while the card spins (PolyStrata, Intel macOS).
+#include <execinfo.h>
+extern int tinycudart_device_owns(const void *p);
+extern int tinycudart_host_mapped(const void *p);
+static int host_not_device(const void *p) {
+  return p && !tinycudart_device_owns(p) && (tinycudart_host_owns(p) || tinycudart_host_mapped(p));
+}
+// cudaMemcpyDefault from what the addresses are: a cudaMalloc range is the card's, anything else the host's.
+static enum cudaMemcpyKind infer_kind(const void *dst, const void *src) {
+  const int dd = tinycudart_device_owns(dst) || (!tinycudart_host_owns(dst) && !tinycudart_host_mapped(dst));
+  const int sd = tinycudart_device_owns(src) || (!tinycudart_host_owns(src) && !tinycudart_host_mapped(src));
+  return dd ? (sd ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice) : (sd ? cudaMemcpyDeviceToHost : cudaMemcpyHostToHost);
+}
+extern size_t tinycudart_device_room(const void *p);
+// A device range that runs past the end of the cudaMalloc holding it (the copy engine faults past the slack pad).
+static int past_end(const void *p, size_t n) {
+  size_t room = tinycudart_device_room(p);
+  return room && n > room;
+}
+static int refuse_past_end(const char *op, const void *dst, const void *src, size_t n, int kind, const void *bad) {
+  static int told;
+  fprintf(stderr, "[tinycudart] REFUSED %s kind=%d %zu bytes dst=%p src=%p: only %zu bytes from %p to the end of its "
+                  "allocation\n", op, kind, n, dst, src, tinycudart_device_room(bad), bad);
+  if (told++ < 8) { void *bt[24]; int k = backtrace(bt, 24); backtrace_symbols_fd(bt, k, 2); }
+  return 1;
+}
+static int refuse_host_as_device(const char *op, const void *dst, const void *src, size_t n, int kind, const void *bad) {
+  static int told;
+  fprintf(stderr, "[tinycudart] REFUSED %s kind=%d %zu bytes dst=%p src=%p: %p is host memory, not a device address "
+                  "(the copy engine would fault on it)\n", op, kind, n, dst, src, bad);
+  if (told++ < 8) { void *bt[24]; int k = backtrace(bt, 24); backtrace_symbols_fd(bt, k, 2); }
+  return 1;
+}
 static tinynv_status_t copy(tinynv_stream_t s, void *dst, const void *src, size_t n, enum cudaMemcpyKind kind) {
-  if (kind == cudaMemcpyDefault) kind = tinycudart_host_owns(dst) ? cudaMemcpyDeviceToHost : tinycudart_host_owns(src) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+  if (kind == cudaMemcpyDefault) kind = infer_kind(dst, src);
+  if (n && ((kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) && host_not_device(dst)) &&
+      refuse_host_as_device("memcpy", dst, src, n, kind, dst)) return TINYNV_ERR_INVALID;
+  if (n && ((kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) && host_not_device(src)) &&
+      refuse_host_as_device("memcpy", dst, src, n, kind, src)) return TINYNV_ERR_INVALID;
+  if (n && (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) && past_end(dst, n) &&
+      refuse_past_end("memcpy dst", dst, src, n, kind, dst)) return TINYNV_ERR_INVALID;
+  if (n && (kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) && past_end(src, n) &&
+      refuse_past_end("memcpy src", dst, src, n, kind, src)) return TINYNV_ERR_INVALID;
   // DEVICE-TO-DEVICE COPIES AS A KERNEL, ON BY DEFAULT: EVERY device-to-device copy runs as the copy2d kernel on the
   // compute queue, not on the copy engine (B, 2026-10-15). llama.cpp issues ~86-113 of them per decoded token on a
   // Flash-Next split, and each one on the copy engine cuts the launch chain and puts two cross-queue acquires between
@@ -210,12 +279,12 @@ static cudaError_t cudaMemcpy2DAsync_noted(void *dst, size_t dpitch, const void 
   TRACE("memcpy2DAsync kind=%d %zux%zu (dpitch %zu spitch %zu)", (int)kind, width, height, dpitch, spitch); tinycudart_count_copy((int)kind, (unsigned long long)width * height);
   if (width > dpitch || width > spitch) return E(cudaErrorInvalidValue);
   if (dpitch == width && spitch == width) return S(copy(st(s), dst, src, width * height, kind));
-  if (kind == cudaMemcpyDefault) kind = tinycudart_host_owns(dst) ? cudaMemcpyDeviceToHost : tinycudart_host_owns(src) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+  if (kind == cudaMemcpyDefault) kind = infer_kind(dst, src);
   if (kind == cudaMemcpyDeviceToDevice && height > 1 && copy2d_kernel(st(s), dst, dpitch, src, spitch, width, height) == TINYNV_OK) return E(cudaSuccess);
   for (size_t r = 0; r < height; r++) { tinynv_status_t x = copy(st(s), (char *)dst + r * dpitch, (const char *)src + r * spitch, width, kind); if (x != TINYNV_OK) return S(x); }
   return E(cudaSuccess);
 }
-cudaError_t cudaMemsetAsync(void *p, int v, size_t n, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_memset(p, v, n); double _t0=tinycudart_now_ns(); cudaError_t _r; { TRACE("memsetAsync %zu bytes = %d", n, v); tinycudart_count_copy(0, n); _r=S(tinynv_memset(st(s), (tinynv_devptr_t)p, v, n)); } tinycudart_time_api(2, tinycudart_now_ns()-_t0); return _r; }
+cudaError_t cudaMemsetAsync(void *p, int v, size_t n, cudaStream_t s) { if (n && (host_not_device(p) ? refuse_host_as_device("memset", p, NULL, n, -1, p) : past_end(p, n) ? refuse_past_end("memset", p, NULL, n, -1, p) : 0)) return E(cudaErrorInvalidValue); if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_memset(p, v, n); double _t0=tinycudart_now_ns(); cudaError_t _r; { TRACE("memsetAsync %zu bytes = %d", n, v); tinycudart_count_copy(0, n); _r=S(tinynv_memset(st(s), (tinynv_devptr_t)p, v, n)); } tinycudart_time_api(2, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaMemset(void *p, int v, size_t n) { tinycudart_capture_note("cudaMemset (synchronous)"); tinynv_status_t r = tinynv_memset(tinycudart_default_stream(), (tinynv_devptr_t)p, v, n); if (r == TINYNV_OK) r = tinynv_stream_sync(tinycudart_default_stream()); return S(r); }
 cudaError_t cudaMallocManaged(void **p, size_t n, unsigned flags) { (void)p; (void)n; (void)flags; return E(cudaErrorNotSupported); } // only under GGML_CUDA_ENABLE_UNIFIED_MEMORY
 cudaError_t cudaMemGetInfo(size_t *free_, size_t *total) {
@@ -348,6 +417,24 @@ cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *n, const
   *n = r; return E(cudaSuccess);
 }
 
+// TINYCUDART_CHECK_PTRS=1: every launch's argument block is read word by word, and a word that is an address in this
+// process's own host memory (and not a cudaMalloc range) is reported with the kernel's name. The card cannot reach host
+// memory through such a pointer here (no host mapping), so a kernel given one faults; this names it before it runs.
+void tinycudart_check_launch_ptrs(const char *name, const unsigned char *blob, size_t len) {
+  static int on = -1, reported;
+  if (on < 0) { const char *e = getenv("TINYCUDART_CHECK_PTRS"); on = e && *e == '1'; }
+  if (!on || reported > 64) return;
+  for (size_t off = 0; off + 8 <= len; off += 8) {
+    uint64_t v; memcpy(&v, blob + off, 8);
+    if (v < 0x100000000ull) continue;
+    const void *p = (const void *)(uintptr_t)v;
+    if (host_not_device(p)) {
+      fprintf(stderr, "[tinycudart] CHECK_PTRS: kernel %s argument word at +%zu = %p is host memory%s\n", name, off, p,
+              tinycudart_host_owns(p) ? " (pinned pool)" : "");
+      reported++;
+    }
+  }
+}
 // --- explicit launches: the argument array is marshalled into the constant-bank layout the cubin declares ---
 static cudaError_t launch_args(tinynv_stream_t s, const void *fn, dim3 g, dim3 b, size_t dyn, void **args) {
   tinynv_kernel_t k = tinycudart_kernel_for(fn); tinynv_kernel_info_t ki;
@@ -359,6 +446,7 @@ static cudaError_t launch_args(tinynv_stream_t s, const void *fn, dim3 g, dim3 b
     memcpy(blob + off, args[i], sz); if (off + sz > len) len = off + sz;
   }
   TRACE("launchEx %s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu params=%zu", tinycudart_kernel_name(fn), g.x, g.y, g.z, b.x, b.y, b.z, dyn, len);
+  tinycudart_check_launch_ptrs(tinycudart_kernel_name(fn), blob, len);
   if (tinycudart_capturing_nv(s))
     return tinycudart_capture_launch(k, tinycudart_kernel_name(fn), g.x, g.y, g.z, b.x, b.y, b.z, (unsigned)dyn, blob, len);
   tinycudart_capture_offstream("a kernel launch on another stream", s);
@@ -368,6 +456,9 @@ static cudaError_t launch_args(tinynv_stream_t s, const void *fn, dim3 g, dim3 b
   tinynv_status_t st = tinynv_launch(s, k, g.x, g.y, g.z, b.x, b.y, b.z, (unsigned)dyn, blob, len);
   tinycudart_time_launch(tinycudart_kernel_name(fn), tinycudart_now_ns() - t0);
   return S(st);
+}
+cudaError_t cudaLaunchKernel(const void *fn, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream) {
+  return launch_args(st(stream), fn, gridDim, blockDim, sharedMem, args);
 }
 cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t *c, const void *fn, void **args) {
   // attributes (programmatic stream serialisation etc.) are scheduling hints; ignoring them keeps the launch fully ordered, which is correct

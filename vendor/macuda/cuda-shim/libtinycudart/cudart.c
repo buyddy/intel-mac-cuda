@@ -328,7 +328,21 @@ void __cudaRegisterFunction(void** hh,const char* hostFun,char* devFun,const cha
   finsert(hostFun,k,strdup(name));
   if (prof) g_prof_regfunc_ns += tinycudart_now_ns() - t0;
 }
-void __cudaRegisterVar(void**h,char*hv,char*dv,const char*n,int ext,size_t s,int c,int g){(void)h;(void)hv;(void)dv;(void)n;(void)ext;(void)s;(void)c;(void)g;}
+typedef struct { const void* hostVar; tinynv_module_t mod; const char* devName; size_t size; } var_t;
+static var_t* g_vars; static size_t g_nvars, g_vcap;
+void __cudaRegisterVar(void**h,char*hv,char*dv,const char*n,int ext,size_t s,int c,int g){
+  (void)dv;(void)ext;(void)c;(void)g;
+  fatbin_handle_t* fh=(fatbin_handle_t*)h;
+  if (!fh || !fh->mod || !hv || !n) return;
+  if (g_nvars==g_vcap){ size_t ncap=g_vcap?g_vcap*2:256; var_t* nv=realloc(g_vars,ncap*sizeof(var_t)); if(!nv) return; g_vars=nv; g_vcap=ncap; }
+  g_vars[g_nvars].hostVar=hv; g_vars[g_nvars].mod=fh->mod; g_vars[g_nvars].devName=strdup(n); g_vars[g_nvars].size=s; g_nvars++;
+}
+int tinycudart_lookup_var(const void* hostVar, tinynv_module_t* mod_out, const char** name_out, size_t* size_out){
+  for (size_t i=0;i<g_nvars;i++){
+    if (g_vars[i].hostVar==hostVar){ if(mod_out)*mod_out=g_vars[i].mod; if(name_out)*name_out=g_vars[i].devName; if(size_out)*size_out=g_vars[i].size; return 0; }
+  }
+  return -1;
+}
 
 cudaError_t cudaConfigureCall(dim3 grid, dim3 block, size_t sh, cudaStream_t stream){
   ensure_init();
@@ -346,6 +360,7 @@ cudaError_t cudaLaunch(const void* func){
   if (!k){ const char* nm=f?f->name:"(never registered)";
     fprintf(stderr,"[tinycudart] cudaLaunch: kernel '%s' (%p) was registered but not found in its module\n",nm,func); return g_lasterr=cudaErrorUnknown; }
   if (tinycudart_trace()) fprintf(stderr,"[trace] launch %s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu params=%zu\n", f->name, g_grid.x,g_grid.y,g_grid.z, g_block.x,g_block.y,g_block.z, g_shmem, g_params_len);
+  { extern void tinycudart_check_launch_ptrs(const char *, const unsigned char *, size_t); tinycudart_check_launch_ptrs(f->name, g_params, g_params_len); }
   { extern int tinycudart_capturing_nv(tinynv_stream_t); extern cudaError_t tinycudart_capture_launch(tinynv_kernel_t, const char*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, const void*, size_t);
     if (tinycudart_capturing_nv(g_stream)) return g_lasterr=tinycudart_capture_launch(k, f->name, g_grid.x,g_grid.y,g_grid.z, g_block.x,g_block.y,g_block.z, (unsigned)g_shmem, g_params, g_params_len);
     extern void tinycudart_capture_offstream(const char *, tinynv_stream_t); tinycudart_capture_offstream("a classic-ABI launch on another stream", g_stream); }
@@ -357,14 +372,72 @@ cudaError_t cudaLaunch(const void* func){
   if (s!=TINYNV_OK){ char what[1200]; snprintf(what,sizeof what,"cudaLaunch(%s grid=%u,%u,%u block=%u,%u,%u smem=%zu params=%zu)",f->name,g_grid.x,g_grid.y,g_grid.z,g_block.x,g_block.y,g_block.z,g_shmem,g_params_len); drv(what,s); }
   return g_lasterr = (s==TINYNV_OK? cudaSuccess : cudaErrorUnknown);
 }
+
+// --- which addresses are this process's video memory, and which are its own host memory ---
+// cudaMalloc's ranges, so a copy and cudaPointerGetAttributes can tell a device address from a host one. Without it every
+// pointer outside the pinned pool was called "device", a pageable host buffer included: a host-to-device copy aimed at one
+// handed the copy engine a host address as a GPU address, and gsp-rm reported an mmu fault (PolyStrata on Intel macOS).
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+typedef struct { uint64_t va, size; } devrange_t;
+static devrange_t *g_devr; static size_t g_ndevr, g_devr_cap;
+static pthread_mutex_t g_devr_lock = PTHREAD_MUTEX_INITIALIZER;
+static void devrange_add(uint64_t va, uint64_t size) {
+  pthread_mutex_lock(&g_devr_lock);
+  if (g_ndevr == g_devr_cap) {
+    size_t c = g_devr_cap ? g_devr_cap * 2 : 256;
+    devrange_t *n = realloc(g_devr, c * sizeof(*n));
+    if (!n) { pthread_mutex_unlock(&g_devr_lock); return; }
+    g_devr = n; g_devr_cap = c;
+  }
+  g_devr[g_ndevr++] = (devrange_t){va, size};
+  pthread_mutex_unlock(&g_devr_lock);
+}
+static void devrange_del(uint64_t va) {
+  pthread_mutex_lock(&g_devr_lock);
+  for (size_t i = 0; i < g_ndevr; i++) if (g_devr[i].va == va) { g_devr[i] = g_devr[--g_ndevr]; break; }
+  pthread_mutex_unlock(&g_devr_lock);
+}
+int tinycudart_device_owns(const void *p) {
+  uint64_t v = (uint64_t)(uintptr_t)p;
+  pthread_mutex_lock(&g_devr_lock);
+  int owns = 0;
+  for (size_t i = 0; i < g_ndevr && !owns; i++) owns = v >= g_devr[i].va && v < g_devr[i].va + g_devr[i].size;
+  pthread_mutex_unlock(&g_devr_lock);
+  return owns;
+}
+// How many bytes from p to the end of the cudaMalloc range holding it (0: no range holds p).
+size_t tinycudart_device_room(const void *p) {
+  uint64_t v = (uint64_t)(uintptr_t)p;
+  size_t room = 0;
+  pthread_mutex_lock(&g_devr_lock);
+  for (size_t i = 0; i < g_ndevr; i++)
+    if (v >= g_devr[i].va && v < g_devr[i].va + g_devr[i].size) { room = (size_t)(g_devr[i].va + g_devr[i].size - v); break; }
+  pthread_mutex_unlock(&g_devr_lock);
+  return room;
+}
+// A live mapping in this process's own address space: host memory, whatever allocated it (malloc, mmap, a file).
+int tinycudart_host_mapped(const void *p) {
+  mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)p;
+  mach_vm_size_t sz = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t obj = MACH_PORT_NULL;
+  kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+  if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+  return kr == KERN_SUCCESS && a <= (mach_vm_address_t)(uintptr_t)p;
+}
 cudaError_t cudaMalloc(void** p, size_t sz){ { extern void tinycudart_capture_note(const char*); tinycudart_capture_note("cudaMalloc"); } ensure_init(); if (!g_dev) { *p=NULL; return g_lasterr=cudaErrorNoDevice; } tinynv_devptr_t d=0; tinynv_status_t s=tinynv_malloc(g_dev,sz,&d); *p=(void*)d;
+  if (s==TINYNV_OK && d) devrange_add((uint64_t)d, sz ? sz : 1);
   if (tinycudart_trace()) fprintf(stderr,"[trace] malloc %zu -> %#llx\n", sz, (unsigned long long)d);
   return g_lasterr=drv("cudaMalloc",s); }
 cudaError_t cudaFree(void* p){ { extern void tinycudart_capture_note(const char*); tinycudart_capture_note("cudaFree"); } if (tinycudart_trace()) fprintf(stderr,"[trace] free %#llx\n",(unsigned long long)(tinynv_devptr_t)p);
   ensure_init();
   if (!g_dev) return g_lasterr=cudaErrorNoDevice;
   if (!p) return g_lasterr=cudaSuccess;
-  return g_lasterr=(tinynv_free(g_dev,(tinynv_devptr_t)p)==TINYNV_OK?cudaSuccess:cudaErrorUnknown); }
+  tinynv_status_t fs=tinynv_free(g_dev,(tinynv_devptr_t)p);
+  if (fs==TINYNV_OK) devrange_del((uint64_t)(uintptr_t)p);
+  return g_lasterr=(fs==TINYNV_OK?cudaSuccess:cudaErrorUnknown); }
 cudaError_t cudaMemcpy(void* dst,const void* src,size_t n,int kind){ { extern void tinycudart_capture_note(const char*); tinycudart_capture_note("cudaMemcpy (synchronous)"); } tinycudart_count_sync();
   if (tinycudart_trace()) fprintf(stderr,"[trace] memcpy kind=%d %zu bytes (sync)\n", kind, n);
   tinycudart_count_copy(kind, n);
@@ -426,7 +499,17 @@ tinynv_status_t tinycudart_query_device(int ordinal, tinynv_device_props_t *p, s
   if (ordinal < 0 || ordinal >= count) return TINYNV_ERR_NODEV;
   if (g_managed) {
     *p = g_cards[ordinal].props;
-    if (free_mem) *free_mem = g_cards[ordinal].free_mem;
+    if (free_mem) {
+      // Live, not the figure discovery read once: a caller sizing a cache after its own allocations (cudaMemGetInfo)
+      // planned against the whole card and failed its next cudaMalloc by exactly what it had already taken.
+      tinynv_device_props_t live;
+      size_t now = 0;
+      if (tinynv_probe_socket(g_cards[ordinal].socket, &live, &now) == TINYNV_OK) {
+        if (now > p->total_mem) now = p->total_mem;
+        g_cards[ordinal].free_mem = now;
+      }
+      *free_mem = g_cards[ordinal].free_mem;
+    }
     return TINYNV_OK;
   }
   tinynv_status_t rc = tinynv_device_props(g_dev, p);

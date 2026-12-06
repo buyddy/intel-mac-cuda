@@ -245,7 +245,17 @@ cublasStatus_t cublasCreate_v2(cublasHandle_t* h){ struct tinyblas_handle* t=cal
 cublasStatus_t cublasDestroy_v2(cublasHandle_t h){ struct tinyblas_handle* t=(struct tinyblas_handle*)h;
   if (t && t->ws) tinynv_free(tinycudart_device(), t->ws); if (t && t->cnt) tinynv_free(tinycudart_device(), t->cnt);
   free(h); return CUBLAS_STATUS_SUCCESS; }
-cublasStatus_t cublasSetStream_v2(cublasHandle_t h, cudaStream_t s){ ((struct tinyblas_handle*)h)->stream=(tinynv_stream_t)s; return CUBLAS_STATUS_SUCCESS; }
+cublasStatus_t cublasSetStream_v2(cublasHandle_t h, cudaStream_t s){
+  if (!h) return CUBLAS_STATUS_NOT_INITIALIZED;
+  ((struct tinyblas_handle*)h)->stream = ((uintptr_t)s > 2) ? (tinynv_stream_t)s : tinycudart_default_stream();
+  return CUBLAS_STATUS_SUCCESS;
+}
+cublasStatus_t cublasGetStream_v2(cublasHandle_t h, cudaStream_t *s){
+  if (!h || !s) return CUBLAS_STATUS_INVALID_VALUE;
+  tinynv_stream_t ts = ((struct tinyblas_handle*)h)->stream;
+  *s = (ts == tinycudart_default_stream()) ? NULL : (cudaStream_t)ts;
+  return CUBLAS_STATUS_SUCCESS;
+}
 cublasStatus_t cublasSetMathMode(cublasHandle_t h, cublasMath_t m){ ((struct tinyblas_handle*)h)->math_mode=(int)m; return CUBLAS_STATUS_SUCCESS; }
 cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k,
     const float* alpha, const float* A,int lda, const float* B,int ldb, const float* beta, float* C,int ldc){
