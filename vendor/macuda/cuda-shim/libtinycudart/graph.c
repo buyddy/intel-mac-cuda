@@ -295,13 +295,18 @@ static void shape(struct CUgraphExec_st *e) {
 static void *g_zero;
 static size_t g_zero_n;
 // The zeroes a zero-fill inside a resident token copies from; grown outside any recording, kept for the process.
+// A buffer that is outgrown is NOT freed: every token recorded while it was current copies from its address for as long
+// as that token is replayed. Freeing it hung QEngine's drafted decode (2026-12-07): a later graph needed a larger fill,
+// the old buffer went back to the allocator and was handed out again, and the earlier tokens "zeroed" a workspace of
+// counters with someone else's data - the next replay of one of them waited on those counters for ever. The first
+// buffer is 64 KB so that growing (and the few KB it strands) is rare.
 static int zero_ready(size_t n) {
   if (n <= g_zero_n) return 1;
+  const size_t want = n < 65536 ? 65536 : n;
   void *p = NULL;
-  if (cudaMalloc(&p, n) != cudaSuccess || cudaMemset(p, 0, n) != cudaSuccess) { if (p) cudaFree(p); (void)cudaGetLastError(); return 0; }
-  if (g_zero) cudaFree(g_zero);
-  g_zero = p;
-  g_zero_n = n;
+  if (cudaMalloc(&p, want) != cudaSuccess || cudaMemset(p, 0, want) != cudaSuccess) { if (p) cudaFree(p); (void)cudaGetLastError(); return 0; }
+  g_zero = p;   // (the previous one stays allocated: see above)
+  g_zero_n = want;
   return 1;
 }
 cudaError_t cudaGraphInstantiate(cudaGraphExec_t *pExec, cudaGraph_t graph, unsigned long long flags) {
