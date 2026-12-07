@@ -135,6 +135,33 @@ int main(void) {
           cudaStreamEndCapture(NULL, &gr) == cudaErrorStreamCaptureInvalidated, "a synchronise inside a capture is refused and spoils it");
     (void)cudaGetLastError();
     CHECK(cudaGraphExecDestroy(ge) == cudaSuccess, "graph exec destroys"); }
+  // a capture spreads to a stream that waits on an event recorded inside it, and that stream's work joins the graph
+  { extern size_t tinycudart_graph_nodes(cudaGraph_t); cudaStream_t s2 = NULL, s3 = NULL; cudaEvent_t fork = NULL, join = NULL;
+    cudaGraph_t gr = NULL; cudaGraphExec_t ge = NULL; enum cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking); cudaStreamCreateWithFlags(&s3, cudaStreamNonBlocking);
+    cudaEventCreateWithFlags(&fork, cudaEventDisableTiming); cudaEventCreateWithFlags(&join, cudaEventDisableTiming);
+    CHECK(cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "multi-stream capture begins");
+    CHECK(cudaMemsetAsync(C, 0, 64, s2) == cudaSuccess && cudaEventRecord(fork, s2) == cudaSuccess, "origin records a node and a fork event");
+    CHECK(cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone, "the side stream is not capturing before its wait");
+    CHECK(cudaStreamWaitEvent(s3, fork, 0) == cudaSuccess && cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusActive,
+          "a wait on the fork event joins the side stream to the capture");
+    CHECK(cudaMemsetAsync(B, 0, 64, s3) == cudaSuccess && cudaEventRecord(join, s3) == cudaSuccess && cudaStreamWaitEvent(s2, join, 0) == cudaSuccess,
+          "the side stream records a node and joins back");
+    CHECK(cudaStreamSynchronize(s3) == cudaErrorStreamCaptureUnsupported, "a synchronise of a joined stream is refused");
+    (void)cudaGetLastError();
+    CHECK(cudaStreamEndCapture(s2, &gr) == cudaErrorStreamCaptureInvalidated, "and spoils the capture");
+    (void)cudaGetLastError();
+    CHECK(cudaStreamBeginCapture(s2, cudaStreamCaptureModeThreadLocal) == cudaSuccess && cudaMemsetAsync(C, 0, 64, s2) == cudaSuccess &&
+          cudaEventRecord(fork, s2) == cudaSuccess && cudaStreamWaitEvent(s3, fork, 0) == cudaSuccess && cudaMemsetAsync(B, 0, 64, s3) == cudaSuccess &&
+          cudaEventRecord(join, s3) == cudaSuccess && cudaStreamWaitEvent(s2, join, 0) == cudaSuccess && cudaMemsetAsync(A, 0, 64, s2) == cudaSuccess &&
+          cudaStreamEndCapture(s2, &gr) == cudaSuccess && gr, "fork, side work, join, more work: the capture ends with a graph");
+    CHECK(tinycudart_graph_nodes(gr) == 3, "the graph holds the side stream's node with the origin's two (%zu nodes)", tinycudart_graph_nodes(gr));
+    CHECK(cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone, "the side stream left the capture with its origin");
+    CHECK(cudaStreamWaitEvent(s3, fork, 0) == cudaSuccess && cudaStreamIsCapturing(s3, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone,
+          "after the capture, a wait on its old event is an ordinary wait");
+    CHECK(cudaGraphInstantiate(&ge, gr, 0) == cudaSuccess && cudaGraphLaunch(ge, s2) == cudaSuccess && cudaStreamSynchronize(s2) == cudaSuccess,
+          "the multi-stream graph replays on its origin stream");
+    cudaGraphExecDestroy(ge); cudaGraphDestroy(gr); cudaStreamDestroy(s2); cudaStreamDestroy(s3); }
   CHECK(cudaGetLastError() == cudaSuccess && cudaPeekAtLastError() == cudaSuccess, "error state clean");
   printf("runtime surface: streams, events, async copies, fills, props, attrs exercised on the null device\n");
   tinycudart_hostpool_stats(&st);

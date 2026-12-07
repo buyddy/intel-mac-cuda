@@ -44,6 +44,8 @@ extern void tinycudart_count_copy(int kind, unsigned long long n);
 extern void tinycudart_count_sync_flushed(void);   // a synchronise the driver said needed no wait: flushed and answered
 // the graph subset (graph.c): is this driver stream being captured, and the recorders the paths below hand off to
 extern int tinycudart_capturing_nv(tinynv_stream_t s);
+extern int tinycudart_capture_event_record(const void *e, tinynv_stream_t s);   // graph.c: an event recorded in a capture carries it
+extern int tinycudart_capture_wait(tinynv_stream_t s, const void *e);           // graph.c: a wait on such an event joins the capture
 extern cudaError_t tinycudart_capture_launch(tinynv_kernel_t k, const char *name, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned smem, const void *params, size_t plen);
 extern cudaError_t tinycudart_capture_memcpy(void *dst, const void *src, size_t n, int kind);
 extern cudaError_t tinycudart_capture_memset(void *p, int v, size_t n);
@@ -132,10 +134,10 @@ static tinynv_device_props_t props(void) {
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags) { (void)flags; tinynv_stream_t t = NULL; tinynv_status_t r = tinynv_stream_create(tinycudart_device(), &t); *s = (cudaStream_t)t; return S(r); }
 cudaError_t cudaStreamDestroy(cudaStream_t s) { return (uintptr_t)s > 2 ? S(tinynv_stream_destroy((tinynv_stream_t)s)) : E(cudaSuccess); }
 cudaError_t cudaStreamSynchronize(cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_refuse(); double _t0=tinycudart_now_ns(); cudaError_t _r; { tinycudart_count_sync(); TRACE("streamSynchronize %p", (void *)s); if (!tinynv_stream_needs_wait(st(s))) { tinycudart_count_sync_flushed(); _r=S(tinynv_stream_flush(st(s))); } else _r=S(tinynv_stream_sync(st(s))); } tinycudart_time_api(3, tinycudart_now_ns()-_t0); return _r; }
-cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { (void)flags; _r=S(tinynv_stream_wait_event(st(s), (tinynv_event_t)e)); } tinycudart_time_api(5, tinycudart_now_ns()-_t0); return _r; }
+cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags) { if (tinycudart_capture_wait(st(s), e)) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { (void)flags; _r=S(tinynv_stream_wait_event(st(s), (tinynv_event_t)e)); } tinycudart_time_api(5, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned flags) { (void)flags; tinynv_event_t t = NULL; tinynv_status_t r = tinynv_event_create(tinycudart_device(), &t); *e = (cudaEvent_t)t; return S(r); }
 cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return E(cudaSuccess); } // the contract has no event destroy; a timeline value is a few bytes, kept for the process lifetime
-cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { _r=S(tinynv_event_record((tinynv_event_t)e, st(s))); } tinycudart_time_api(4, tinycudart_now_ns()-_t0); return _r; }
+cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { if (tinycudart_capture_event_record(e, st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { _r=S(tinynv_event_record((tinynv_event_t)e, st(s))); } tinycudart_time_api(4, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventSynchronize(cudaEvent_t e) { tinycudart_capture_note("cudaEventSynchronize"); double _t0=tinycudart_now_ns(); cudaError_t _r; { tinycudart_count_sync(); TRACE("eventSynchronize %p", (void *)e); _r=S(tinynv_event_sync((tinynv_event_t)e)); } tinycudart_time_api(6, tinycudart_now_ns()-_t0); return _r; }
 cudaError_t cudaEventQuery(cudaEvent_t e) {
   if (!e) return E(cudaErrorInvalidValue);

@@ -47,16 +47,78 @@ typedef struct {
 } gnode_t;
 
 struct CUgraph_st { gnode_t *nodes; size_t n, cap; };
-struct CUgraphExec_st { gnode_t *nodes; size_t n; unsigned long launched; tinynv_graph_t drv; int drv_refused; };
+struct CUgraphExec_st {
+  gnode_t *nodes; size_t n; unsigned long launched; tinynv_graph_t drv; int drv_refused;
+  size_t fl, ll;      // the first and the last launch; nodes before fl run ahead of a resident token, nodes after ll behind it
+  int eligible;       // everything between them can be part of one chain (see shape())
+  size_t zero_need;   // the largest zero-fill between them, served as a copy from g_zero
+};
 
-static struct { int active, invalid; tinynv_stream_t nvs; struct CUgraph_st *g; } cap;
+// MORE THAN ONE STREAM (2026-12-07). CUDA lets a capture spread: a stream that waits on an event recorded on a
+// capturing stream joins the capture, and its work becomes nodes of the same graph. QEngine forks its prefetch and
+// side kernels that way in every decode step, so a recording of the origin stream alone would replay without them.
+// Here every stream already runs on one in-order queue, in the order the host issues the work, and that is the order
+// the eager run uses. So a joined stream's work goes into the same recording in issue order, and a replay on any
+// stream runs all of it in that order: exactly what the eager step did. The events that carry the capture are
+// remembered (evs) until the capture ends; every joined stream leaves it then.
+#define CAP_STREAMS 32
+#define CAP_EVENTS 256
+static struct {
+  int active, invalid;
+  tinynv_stream_t nvs;
+  struct CUgraph_st *g;
+  tinynv_stream_t joined[CAP_STREAMS];
+  int njoined;
+  const void *evs[CAP_EVENTS];
+  int nevs;
+} cap;
 static unsigned long g_captures, g_graph_launches, g_nodes_replayed, g_nodes_recorded, g_resident_replays, g_resident_records;
 
 static tinynv_stream_t nvs_of(cudaStream_t s) { return (uintptr_t)s > 2 ? (tinynv_stream_t)s : tinycudart_default_stream(); }
 static cudaError_t E(cudaError_t e) { tinycudart_set_error(e); return e; }
 
-// Is this (driver) stream the one being captured? Called on the launch and copy paths before they touch the driver.
-int tinycudart_capturing_nv(tinynv_stream_t s) { return cap.active && s == cap.nvs; }
+// Is this (driver) stream being captured, as the origin or joined? Called on the launch and copy paths first.
+int tinycudart_capturing_nv(tinynv_stream_t s) {
+  if (!cap.active) return 0;
+  if (s == cap.nvs) return 1;
+  for (int i = 0; i < cap.njoined; i++) if (cap.joined[i] == s) return 1;
+  return 0;
+}
+static int cap_event_index(const void *e) {
+  for (int i = 0; i < cap.nevs; i++) if (cap.evs[i] == e) return i;
+  return -1;
+}
+// cudaEventRecord(e, s): 1 when s is captured, which makes e carry the capture to whoever waits on it (nothing is
+// recorded: the queue's order is the dependency). Recorded again outside the capture, e stops carrying it; 0.
+int tinycudart_capture_event_record(const void *e, tinynv_stream_t s) {
+  if (!cap.active || !e) return 0;
+  int i = cap_event_index(e);
+  if (!tinycudart_capturing_nv(s)) {
+    if (i >= 0) cap.evs[i] = cap.evs[--cap.nevs];
+    return 0;
+  }
+  if (i < 0) {
+    if (cap.nevs == CAP_EVENTS) { cap.invalid = 1; fprintf(stderr, "[tinycudart] graphs: more than %d events carry one capture\n", CAP_EVENTS); }
+    else cap.evs[cap.nevs++] = e;
+  }
+  return 1;
+}
+// cudaStreamWaitEvent(s, e): 1 when s is captured or joins the capture now (e was recorded on a captured stream);
+// 0 for an ordinary wait.
+int tinycudart_capture_wait(tinynv_stream_t s, const void *e) {
+  if (!cap.active) return 0;
+  if (tinycudart_capturing_nv(s)) return 1;
+  if (!e || cap_event_index(e) < 0) return 0;
+  if (cap.njoined == CAP_STREAMS) {
+    cap.invalid = 1;
+    fprintf(stderr, "[tinycudart] graphs: more than %d streams joined one capture\n", CAP_STREAMS);
+    return 1;
+  }
+  cap.joined[cap.njoined++] = s;
+  return 1;
+}
+// For the tests: how many nodes a captured graph holds.
+size_t tinycudart_graph_nodes(cudaGraph_t graph) { return graph ? ((struct CUgraph_st *)graph)->n : 0; }
 // Work issued on a DIFFERENT stream while a capture is active: it runs now and is never replayed, which is the same
 // silent hole the unrecorded strided copy was. Counted by name so it cannot hide.
 void tinycudart_capture_offstream(const char *what, tinynv_stream_t s) {
@@ -149,13 +211,14 @@ static gnode_t *clone_nodes(const gnode_t *src, size_t n) {
 }
 
 cudaError_t cudaStreamBeginCapture(cudaStream_t s, enum cudaStreamCaptureMode mode) {
-  (void)mode;   // relaxed or not, only the captured stream's own work is recorded here
+  (void)mode;   // relaxed or not: the origin's work and that of the streams that join it (tinycudart_capture_wait)
   if (cap.active) return E(cudaErrorStreamCaptureUnsupported);
   cap.g = calloc(1, sizeof(*cap.g));
   if (!cap.g) return E(cudaErrorMemoryAllocation);
   cap.nvs = nvs_of(s);
   cap.active = 1;
   cap.invalid = 0;
+  cap.njoined = cap.nevs = 0;
   g_captures++;
   if (tinycudart_trace()) fprintf(stderr, "[trace] graph capture begins on stream %p\n", (void *)s);
   return E(cudaSuccess);
@@ -165,24 +228,81 @@ cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t *pGraph) {
   struct CUgraph_st *g = cap.g;
   cap.active = 0;
   cap.g = NULL;
+  int joined = cap.njoined;
+  cap.njoined = cap.nevs = 0;   // every joined stream leaves the capture with its origin
   if (cap.invalid) { free_nodes(g->nodes, g->n); free(g); if (pGraph) *pGraph = NULL; return E(cudaErrorStreamCaptureInvalidated); }
   // Which part of the caller this capture is, named by its kernels: a wrong replay is localised to a stage this way
   // (on 2026-09-19 the question was whether stable-diffusion.cpp was graphing its diffusion steps or its decoder).
   { size_t launches = 0, copies = 0, fills = 0, strided = 0;
     for (size_t i = 0; i < g->n; i++)
       switch (g->nodes[i].kind) { case 0: launches++; break; case 1: copies++; break; case 2: fills++; break; default: strided++; }
-    fprintf(stderr, "[tinycudart] graphs: capture %lu holds %zu launches, %zu copies, %zu fills, %zu strided copies; first:", g_captures, launches, copies, fills, strided);
+    fprintf(stderr, "[tinycudart] graphs: capture %lu holds %zu launches, %zu copies, %zu fills, %zu strided copies (%d other stream%s joined); first:",
+            g_captures, launches, copies, fills, strided, joined, joined == 1 ? "" : "s");
     size_t shown = 0;
     for (size_t i = 0; i < g->n && shown < 3; i++) if (g->nodes[i].kind == 0) { fprintf(stderr, " %s", g->nodes[i].name); shown++; }
     fprintf(stderr, " ... last:");
     for (size_t i = g->n, shown2 = 0; i-- > 0 && shown2 < 3; ) if (g->nodes[i].kind == 0) { fprintf(stderr, " %s", g->nodes[i].name); shown2++; }
-    fprintf(stderr, "\n"); }
+    fprintf(stderr, "\n");
+    // TINYCUDART_GRAPH_NODES=1: every node that is not a launch, with its place among the launches - what decides
+    // whether the driver can keep the token resident (copies and fills must all come first)
+    static int dump = -1;
+    if (dump < 0) { const char *v = getenv("TINYCUDART_GRAPH_NODES"); dump = v && *v == '1'; }
+    if (dump) {
+      static const char *kinds[] = {"launch", "copy", "fill", "strided copy"};
+      static const char *dirs[] = {"h2h", "h2d", "d2h", "d2d", "default"};
+      size_t nl = 0;
+      for (size_t i = 0; i < g->n; i++) {
+        const gnode_t *nd = &g->nodes[i];
+        if (nd->kind == 0) { nl++; continue; }
+        fprintf(stderr, "[tinycudart]   node %zu after %zu launches (last %s): %s %s %zu bytes dst %p src %p\n", i, nl,
+                nl ? g->nodes[i - 1].kind == 0 ? g->nodes[i - 1].name : "(not a launch)" : "-", kinds[nd->kind],
+                nd->kind == 1 && nd->mkind >= 0 && nd->mkind <= 4 ? dirs[nd->mkind] : "", nd->kind == 3 ? nd->width * nd->height : nd->n,
+                nd->dst, nd->src);
+      }
+    } }
   if (pGraph) *pGraph = (cudaGraph_t)g;
   return E(cudaSuccess);
 }
 cudaError_t cudaStreamIsCapturing(cudaStream_t s, enum cudaStreamCaptureStatus *status) {
   if (status) *status = tinycudart_capturing_nv(nvs_of(s)) ? cudaStreamCaptureStatusActive : cudaStreamCaptureStatusNone;
   return E(cudaSuccess);
+}
+// WHERE THE COPIES ARE (2026-12-07). The driver keeps a token resident as one chain of launches; copies and fills go on
+// the copy queue, so a recording used to need all of them before the first launch. QEngine's decode step has three
+// small uploads first, a 4 KB zero-fill of a workspace among its launches, and the 4-byte read-back of the token last.
+// So: the copies before the first launch run ahead of the token as before, those after the last launch run behind it
+// (on this one in-order queue they still follow its work), and between them a device-to-device copy or a zero-fill is
+// allowed, both served by the lent copy kernel (a zero-fill copies from g_zero), which is a launch and joins the chain.
+// Anything else between the launches (an upload, a fill with another byte, a strided copy) keeps the token unrecorded.
+static void shape(struct CUgraphExec_st *e) {
+  e->fl = e->ll = 0;
+  e->zero_need = 0;
+  int any = 0;
+  for (size_t i = 0; i < e->n; i++) if (e->nodes[i].kind == 0) { if (!any) e->fl = i; e->ll = i; any = 1; }
+  e->eligible = any;
+  // a copy between the launches has to be a kernel to join the chain: not with TINYCUDART_D2D_KERNEL=0 (cudart_api.c)
+  const char *d2dk = getenv("TINYCUDART_D2D_KERNEL");
+  const int chain_copies = !(d2dk && *d2dk == '0');
+  for (size_t i = e->fl; any && i <= e->ll; i++) {
+    const gnode_t *nd = &e->nodes[i];
+    if (nd->kind == 0) continue;
+    if (!chain_copies) { e->eligible = 0; break; }
+    if (nd->kind == 2 && nd->value == 0) { if (nd->n > e->zero_need) e->zero_need = nd->n; continue; }
+    if (nd->kind == 1 && nd->mkind == cudaMemcpyDeviceToDevice) continue;
+    e->eligible = 0;
+  }
+}
+static void *g_zero;
+static size_t g_zero_n;
+// The zeroes a zero-fill inside a resident token copies from; grown outside any recording, kept for the process.
+static int zero_ready(size_t n) {
+  if (n <= g_zero_n) return 1;
+  void *p = NULL;
+  if (cudaMalloc(&p, n) != cudaSuccess || cudaMemset(p, 0, n) != cudaSuccess) { if (p) cudaFree(p); (void)cudaGetLastError(); return 0; }
+  if (g_zero) cudaFree(g_zero);
+  g_zero = p;
+  g_zero_n = n;
+  return 1;
 }
 cudaError_t cudaGraphInstantiate(cudaGraphExec_t *pExec, cudaGraph_t graph, unsigned long long flags) {
   (void)flags;
@@ -193,6 +313,7 @@ cudaError_t cudaGraphInstantiate(cudaGraphExec_t *pExec, cudaGraph_t graph, unsi
   e->nodes = clone_nodes(g->nodes, g->n);
   if (!e->nodes) { free(e); return E(cudaErrorMemoryAllocation); }
   e->n = g->n;
+  shape(e);
   *pExec = (cudaGraphExec_t)e;
   return E(cudaSuccess);
 }
@@ -210,14 +331,15 @@ cudaError_t cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph, cudaGra
   free_nodes(e->nodes, e->n);
   e->nodes = fresh;
   e->n = g->n;
+  shape(e);
   if (info) { memset(info, 0, sizeof(*info)); info->result = cudaGraphExecUpdateSuccess; }
   return E(cudaSuccess);
 }
 // One replay of the recording. With the driver keeping the token resident (TINYNV_GRAPH_RESIDENT), the first replay
-// records it there - the copies run, the launches are recorded rather than run, and sealing runs the whole token as
-// one chain - and every replay after that is the copies followed by one batch. The driver's recording needs every
-// copy and fill to come before the first launch (they run on the copy queue ahead of the chain); a recording where
-// they do not is replayed launch by launch, as is one the driver declines.
+// records it there - the copies ahead run, the launches are recorded rather than run, sealing runs the whole token as
+// one chain, and the copies behind run - and every replay after that is the copies ahead, one batch, the copies
+// behind (shape() says which recordings qualify). One that does not is replayed launch by launch, as is one the
+// driver declines.
 static cudaError_t replay_launch(gnode_t *nd, tinynv_stream_t nvs, size_t i) {
   tinycudart_count_launch(nd->name);
   double t0 = tinycudart_now_ns();
@@ -229,59 +351,58 @@ static cudaError_t replay_launch(gnode_t *nd, tinynv_stream_t nvs, size_t i) {
   }
   return cudaSuccess;
 }
+// A node that is not a launch, run in place. Inside a token being recorded, a zero-fill is a copy from g_zero.
+static cudaError_t run_other(const gnode_t *nd, cudaStream_t s, int as_chain) {
+  if (nd->kind == 1) return cudaMemcpyAsync(nd->dst, nd->src, nd->n, (enum cudaMemcpyKind)nd->mkind, s);
+  if (nd->kind == 3) return cudaMemcpy2DAsync(nd->dst, nd->dpitch, nd->src, nd->spitch, nd->width, nd->height, (enum cudaMemcpyKind)nd->mkind, s);
+  if (as_chain) return nd->n ? cudaMemcpyAsync(nd->dst, g_zero, nd->n, cudaMemcpyDeviceToDevice, s) : cudaSuccess;
+  return cudaMemsetAsync(nd->dst, nd->value, nd->n, s);
+}
+static cudaError_t run_range(struct CUgraphExec_st *e, size_t a, size_t b, cudaStream_t s, tinynv_stream_t nvs, int as_chain) {
+  for (size_t i = a; i < b; i++) {
+    gnode_t *nd = &e->nodes[i];
+    cudaError_t r = nd->kind == 0 ? replay_launch(nd, nvs, i) : run_other(nd, s, as_chain);
+    if (r != cudaSuccess) return r;
+  }
+  return cudaSuccess;
+}
 cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
   struct CUgraphExec_st *e = (struct CUgraphExec_st *)exec;
   if (!e) return E(cudaErrorInvalidValue);
   tinynv_stream_t nvs = nvs_of(s);
-  if (e->drv) {
-    for (size_t i = 0; i < e->n; i++) {
-      gnode_t *nd = &e->nodes[i];
-      cudaError_t r = nd->kind == 1 ? cudaMemcpyAsync(nd->dst, nd->src, nd->n, (enum cudaMemcpyKind)nd->mkind, s)
-                    : nd->kind == 2 ? cudaMemsetAsync(nd->dst, nd->value, nd->n, s)
-                    : nd->kind == 3 ? cudaMemcpy2DAsync(nd->dst, nd->dpitch, nd->src, nd->spitch, nd->width, nd->height, (enum cudaMemcpyKind)nd->mkind, s)
-                                    : cudaSuccess;
-      if (r != cudaSuccess) return r;
-    }
+  cudaError_t r;
+  if (e->drv) {   // a resident token: the copies ahead of it, the token as one batch, the copies behind it
+    if ((r = run_range(e, 0, e->fl, s, nvs, 0)) != cudaSuccess) return r;
     tinynv_status_t st = tinynv_graph_launch(nvs, e->drv);
     if (st != TINYNV_OK) {
       fprintf(stderr, "[tinycudart] the resident token could not be replayed (%s)\n", tinynv_last_error());
       return E(cudaErrorUnknown);
     }
+    if ((r = run_range(e, e->ll + 1, e->n, s, nvs, 0)) != cudaSuccess) return r;
     e->launched++; g_graph_launches++; g_nodes_replayed += e->n; g_resident_replays++;
     return E(cudaSuccess);
   }
-  int recording = 0;
-  if (!e->drv_refused) {
-    int launches_seen = 0, ordered = 1;
-    for (size_t i = 0; i < e->n; i++) { if (e->nodes[i].kind == 0) launches_seen = 1; else if (launches_seen) ordered = 0; }
-    tinynv_status_t st = ordered ? tinynv_graph_begin(nvs) : TINYNV_ERR_UNSUPPORTED;
-    if (st == TINYNV_OK) recording = 1;
-    else { e->drv_refused = 1; if (st != TINYNV_ERR_UNSUPPORTED) fprintf(stderr, "[tinycudart] the token will not be kept resident (%s); replaying launch by launch\n", tinynv_last_error()); }
-  }
-  for (size_t i = 0; i < e->n; i++) {
-    gnode_t *nd = &e->nodes[i];
-    if (nd->kind == 0) {
-      cudaError_t r = replay_launch(nd, nvs, i);
-      if (r != cudaSuccess) return r;
-    } else if (nd->kind == 1) {
-      cudaError_t r = cudaMemcpyAsync(nd->dst, nd->src, nd->n, (enum cudaMemcpyKind)nd->mkind, s);
-      if (r != cudaSuccess) return r;
-    } else if (nd->kind == 3) {
-      cudaError_t r = cudaMemcpy2DAsync(nd->dst, nd->dpitch, nd->src, nd->spitch, nd->width, nd->height, (enum cudaMemcpyKind)nd->mkind, s);
-      if (r != cudaSuccess) return r;
+  if (!e->drv_refused && (!e->eligible || !zero_ready(e->zero_need))) e->drv_refused = 1;
+  if (e->drv_refused) {   // launch by launch, every node in its place
+    if ((r = run_range(e, 0, e->n, s, nvs, 0)) != cudaSuccess) return r;
+  } else {
+    if ((r = run_range(e, 0, e->fl, s, nvs, 0)) != cudaSuccess) return r;
+    tinynv_status_t st = tinynv_graph_begin(nvs);
+    if (st != TINYNV_OK) {
+      e->drv_refused = 1;
+      if (st != TINYNV_ERR_UNSUPPORTED) fprintf(stderr, "[tinycudart] the token will not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
+      if ((r = run_range(e, e->fl, e->n, s, nvs, 0)) != cudaSuccess) return r;
     } else {
-      cudaError_t r = cudaMemsetAsync(nd->dst, nd->value, nd->n, s);
-      if (r != cudaSuccess) return r;
+      if ((r = run_range(e, e->fl, e->ll + 1, s, nvs, 1)) != cudaSuccess) return r;   // recorded, not run
+      st = tinynv_graph_end(nvs, &e->drv);
+      if (st != TINYNV_OK || !e->drv) {
+        // the recorded launches did not run: run them now, and never record this one again
+        e->drv = NULL; e->drv_refused = 1;
+        fprintf(stderr, "[tinycudart] the token could not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
+        if ((r = run_range(e, e->fl, e->ll + 1, s, nvs, 0)) != cudaSuccess) return r;
+      } else g_resident_records++;
+      if ((r = run_range(e, e->ll + 1, e->n, s, nvs, 0)) != cudaSuccess) return r;
     }
-  }
-  if (recording) {
-    tinynv_status_t st = tinynv_graph_end(nvs, &e->drv);
-    if (st != TINYNV_OK || !e->drv) {
-      // the recorded launches did not run: run them now, and never record this one again
-      e->drv = NULL; e->drv_refused = 1;
-      fprintf(stderr, "[tinycudart] the token could not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
-      for (size_t i = 0; i < e->n; i++) if (e->nodes[i].kind == 0) { cudaError_t r = replay_launch(&e->nodes[i], nvs, i); if (r != cudaSuccess) return r; }
-    } else g_resident_records++;
   }
   e->launched++;
   g_graph_launches++;
