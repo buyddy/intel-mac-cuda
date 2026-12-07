@@ -21,6 +21,7 @@ typedef struct {
   tinynv_vmap_t vmap;
   uint64_t      bar1_off;
   int           cpu_vis;
+  int           imported;   /* RM_CMD_SYSMEM_IMPORT: another card's buffer, not counted in sysmem_used */
 } fw_res_alloc_t;
 
 typedef struct {
@@ -66,6 +67,7 @@ typedef struct {
   uint64_t        vram_used;
   uint64_t        bar_used;
   uint64_t        sysmem_used;
+  int             recv_fd;          /* fd that came with the current request (SCM_RIGHTS), or -1; the caller closes it */
 
   int             chan_open;
   uint32_t        chan_handle;

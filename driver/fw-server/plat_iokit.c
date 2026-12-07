@@ -17,11 +17,13 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,7 +48,11 @@ typedef struct {
   uint64_t *pages;
   size_t    npages;
   int       shm_fd;
-  int       in_use;
+  int       in_use;       /* for an imported slot: how many mappings hold it */
+  int       imported;     /* another process's memory, pinned here for this card: never reused, never cleared */
+  uint32_t  obj_id;       /* an imported slot's VM object, to find it again when the same buffer comes back */
+  void     *map_base;     /* an imported slot's whole mapping: the kext's scratch area, then the buffer */
+  size_t    map_len;
   char      shm_name[32];
 } iokit_dma_slot_t;
 
@@ -181,7 +187,8 @@ static void iokit_close(fw_plat_t *p) {
 
   for (size_t i = 0; i < st->dma_count; i++) {
     iokit_dma_slot_t *s = &st->dma_pool[i];
-    if (s->va && s->va != MAP_FAILED) munmap(s->va, s->size);
+    if (s->imported) { if (s->map_base) munmap(s->map_base, s->map_len); }
+    else if (s->va && s->va != MAP_FAILED) munmap(s->va, s->size);
     if (s->shm_fd >= 0) close(s->shm_fd);
     if (s->shm_name[0]) shm_unlink(s->shm_name);
     free(s->pages);
@@ -260,7 +267,7 @@ static ssize_t pick_dma_pool_slot(const iokit_state_t *st, size_t want) {
   size_t max_reuse = want < 0x10000u ? 0x10000u : want * 2u;
   for (size_t i = 0; i < st->dma_count; i++) {
     const iokit_dma_slot_t *s = &st->dma_pool[i];
-    if (s->in_use || s->size < want) continue;
+    if (s->imported || s->in_use || s->size < want) continue;
     if (s->size == want) return (ssize_t)i;
     if (s->size <= max_reuse && (best < 0 || s->size < st->dma_pool[best].size)) best = (ssize_t)i;
     if (fallback < 0 || s->size < st->dma_pool[fallback].size) fallback = (ssize_t)i;
@@ -379,11 +386,126 @@ static int iokit_dma_alloc(fw_plat_t *p, size_t size, fw_plat_dma_t *out) {
   return 0;
 }
 
+/* The VM object behind a mapping in this process: the same shared buffer mapped twice gives the same id. */
+static int region_object_id(void *va, uint32_t *obj) {
+  mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)va;
+  mach_vm_size_t sz = 0;
+  vm_region_top_info_data_t info;
+  mach_msg_type_number_t cnt = VM_REGION_TOP_INFO_COUNT;
+  mach_port_t obj_name = MACH_PORT_NULL;
+  kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_TOP_INFO, (vm_region_info_t)&info, &cnt,
+                                    &obj_name);
+  if (kr != KERN_SUCCESS || a != (mach_vm_address_t)(uintptr_t)va || !info.obj_id) return -1;
+  *obj = info.obj_id;
+  return 0;
+}
+
+/* Pin a buffer another card's server allocated, so this card can reach it. The kext only pins and maps; it cannot
+ * unpin, and each pin takes one of its 512 slots. So an imported buffer stays pinned until the server exits, and the
+ * slot is found again by its VM object when the same buffer is imported again (the owner's pool reuses its buffers,
+ * so the set of buffers that can come here is bounded by that pool).
+ *
+ * The kext writes its page list over the start of whatever it pins. The buffer is someone else's and may be in use,
+ * so it is never what the kext writes into: a private scratch area is mapped directly in front of it, the two are
+ * pinned as one range, the list lands in the scratch area, and the scratch pages are dropped from the page list. The
+ * scratch holds one 16-byte entry per page of the whole range (the worst case, one segment per page) up to the
+ * kext's own cap of 16383 entries. */
+static int iokit_dma_import(fw_plat_t *p, int fd, size_t size, fw_plat_dma_t *out) {
+  iokit_state_t *st = (iokit_state_t *)p->ctx;
+  if (!st || st->conn == IO_OBJECT_NULL || !out || fd < 0 || size == 0) return -EINVAL;
+  if (size & (IOKIT_PAGE_SIZE - 1u)) return -EINVAL;
+
+  struct stat sb;
+  if (fstat(fd, &sb) < 0 || sb.st_size < 0 || (uint64_t)sb.st_size < size) {
+    fw_plat_log(p, FW_LOG_ERR, "import: the buffer is smaller than the %zu bytes asked for", size);
+    return -EINVAL;
+  }
+  size_t npages = size / IOKIT_PAGE_SIZE;
+  size_t spages = (npages + 1u + 254u) / 255u; /* s pages hold 256*s - 1 entries; s + npages are needed */
+  if (spages > 64u) spages = 64u;              /* 64 pages hold the kext's 16384 entries */
+  size_t scratch = spages * IOKIT_PAGE_SIZE, total = scratch + size;
+
+  uint8_t *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+  if (base == MAP_FAILED) {
+    fw_plat_log(p, FW_LOG_ERR, "import: reserving %zu bytes failed: %s", total, strerror(errno));
+    return -ENOMEM;
+  }
+  void *va = mmap(base + scratch, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+  uint32_t obj = 0;
+  if (va != base + scratch || region_object_id(va, &obj)) {
+    munmap(base, total);
+    fw_plat_log(p, FW_LOG_ERR, "import: mapping the buffer failed: %s", va == MAP_FAILED ? strerror(errno) : "no VM object");
+    return -ENOMEM;
+  }
+
+  iokit_dma_slot_t *slot = NULL;
+  for (size_t i = 0; i < st->dma_count; i++) {
+    iokit_dma_slot_t *s = &st->dma_pool[i];
+    if (s->imported && s->obj_id == obj && s->size == size) { slot = s; break; }
+  }
+  if (slot) {
+    munmap(base, total); /* already pinned through the slot's own mapping */
+  } else {
+    if (st->dma_count >= IOKIT_MAX_DMA) {
+      munmap(base, total);
+      fw_plat_log(p, FW_LOG_ERR, "import: DMA pool exhausted (%d kext slots)", IOKIT_MAX_DMA);
+      return -ENOMEM;
+    }
+    uint64_t *pages = calloc(npages, sizeof(uint64_t));
+    if (!pages) {
+      munmap(base, total);
+      return -ENOMEM;
+    }
+    uint64_t in[2] = {(uint64_t)(uintptr_t)base, (uint64_t)total};
+    uint64_t nsegs = 0;
+    uint32_t out_cnt = 1;
+    kern_return_t kr = IOConnectCallScalarMethod(st->conn, IOKIT_SEL_PREPARE_DMA, in, 2, &nsegs, &out_cnt);
+    if (kr != KERN_SUCCESS) {
+      free(pages);
+      munmap(base, total);
+      fw_plat_log(p, FW_LOG_ERR, "import: prepareDMA(%zu bytes) failed: 0x%x", total, kr);
+      return -ENOMEM;
+    }
+    /* the list, in the scratch area; its first spages pages are the scratch's own */
+    const uint64_t *seg = (const uint64_t *)base;
+    size_t skip = spages, n = 0, maxent = scratch / 16u;
+    for (size_t i = 0; i < maxent && seg[2 * i + 1] && n < npages; i++)
+      for (uint64_t o = 0; o < seg[2 * i + 1] && n < npages; o += IOKIT_PAGE_SIZE) {
+        if (skip) { skip--; continue; }
+        pages[n++] = seg[2 * i] + o;
+      }
+    /* the kext holds this pin from here on: the slot is recorded even if the list came out short, so it is never
+     * pinned a second time, and its mapping stays for as long as the pin does */
+    slot = &st->dma_pool[st->dma_count++];
+    *slot = (iokit_dma_slot_t){.va = va, .size = size, .pages = pages, .npages = npages, .shm_fd = -1,
+                               .imported = 1, .obj_id = obj, .map_base = base, .map_len = total};
+    if (n != npages) {
+      fw_plat_log(p, FW_LOG_ERR, "import: prepareDMA(%zu bytes) returned %zu of %zu pages", size, n, npages);
+      slot->obj_id = 0; /* unusable: never matched again */
+      return -EIO;
+    }
+  }
+
+  slot->in_use++;
+  *out = (fw_plat_dma_t){
+      .va = slot->va,
+      .size = slot->size,
+      .pages = slot->pages,
+      .npages = slot->npages,
+      .export_fd = -1,
+      .priv = slot,
+  };
+  return 0;
+}
+
 static void iokit_dma_free(fw_plat_t *p, fw_plat_dma_t *d) {
   (void)p;
   if (!d) return;
   iokit_dma_slot_t *slot = (iokit_dma_slot_t *)d->priv;
-  if (slot) {
+  if (slot && slot->imported) {
+    /* the owner's memory: left as it is, and left pinned (the kext cannot unpin), for the next import of it */
+    if (slot->in_use > 0) slot->in_use--;
+  } else if (slot) {
     if (slot->va && d->size <= slot->size) memset(slot->va, 0, d->size);
     slot->in_use = 0;
   }
@@ -399,6 +521,7 @@ static void iokit_dma_stats(fw_plat_t *p, size_t *total_slots, size_t *in_use_sl
     for (size_t i = 0; i < st->dma_count; i++) {
       if (st->dma_pool[i].in_use) in_use++;
     }
+    /* imported slots are pinned twice, not new memory: they count as slots but not as pinned bytes */
   }
   if (total_slots) *total_slots = total;
   if (in_use_slots) *in_use_slots = in_use;
@@ -443,6 +566,7 @@ static const fw_plat_ops_t g_iokit_ops = {
     .bar_export_fd = iokit_bar_export_fd,
     .dma_alloc = iokit_dma_alloc,
     .dma_free = iokit_dma_free,
+    .dma_import = iokit_dma_import,
     .dma_stats = iokit_dma_stats,
     .reset_flr = iokit_reset_flr,
     .quiesce_bus_master = iokit_quiesce_bus_master,

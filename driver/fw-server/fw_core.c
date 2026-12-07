@@ -155,6 +155,28 @@ static int fw_core_pci_init(fw_core_t *core, fw_plat_t *plat) {
   return 0;
 }
 
+int fw_core_dma_import(fw_core_t *core, int fd, size_t size, tinynv_dma_t *out) {
+  if (!core || !core->plat || !core->plat->ops || !out) return FW_RM_ERR_INVALID;
+  if (!core->plat->ops->dma_import) return FW_RM_ERR_UNSUPPORTED;
+  fw_plat_dma_t *pd = calloc(1, sizeof(*pd));
+  if (!pd) return FW_RM_ERR_NOMEM;
+  int rc = core->plat->ops->dma_import(core->plat, fd, size, pd);
+  if (rc) {
+    free(pd);
+    tinynv_fail("fw-core: dma_import(%zu) failed (%s)", size, strerror(-rc));
+    return rc == -EINVAL ? FW_RM_ERR_INVALID : rc == -EIO ? FW_RM_ERR_IO : FW_RM_ERR_NOMEM;
+  }
+  *out = (tinynv_dma_t){
+      .va = pd->va,
+      .size = pd->size,
+      .pages = pd->pages,
+      .npages = pd->npages,
+      .ctx = pd,
+  };
+  tinynv_dma_bind_host(out);
+  return FW_RM_OK;
+}
+
 int fw_core_dma_export_fd(const tinynv_dma_t *dma) {
   if (!dma || !dma->ctx) return -1;
   const fw_plat_dma_t *pd = (const fw_plat_dma_t *)dma->ctx;
@@ -786,6 +808,7 @@ int fw_core_fill_hello(const fw_core_t *core, uint32_t session_seq, fw_rm_hello_
   hr->session_seq = session_seq;
   hr->caps_mask = FW_RM_CAP_SYSMEM_CMD | FW_RM_CAP_SYSMEM_GPFIFO | FW_RM_CAP_POWER_TEXT | FW_RM_CAP_POWER_LIMIT;
   if (core->max_clients > 1) hr->caps_mask |= FW_RM_CAP_MULTI_CLIENT;
+  if (core->plat && core->plat->ops && core->plat->ops->dma_import) hr->caps_mask |= FW_RM_CAP_SYSMEM_IMPORT;
   snprintf(hr->fw_ver, sizeof(hr->fw_ver), "%s", TINYNV_FW_VER);
   snprintf(hr->chip_name, sizeof(hr->chip_name), "%s", d->chip_name);
   return FW_RM_OK;

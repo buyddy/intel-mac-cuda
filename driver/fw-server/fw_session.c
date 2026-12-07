@@ -147,6 +147,42 @@ static void free_session_mapping(fw_session_t *s, tinynv_vmap_t *map) {
   tinynv_mm_vmap_free_as(mm, s->root_pd, s->va, map);
 }
 
+/* Map host pages another card's server allocated (already pinned for this card by fw_core_dma_import) into the
+ * session's address space. On failure the import is released. */
+static int map_imported(tinynv_mm_t *mm, uint64_t root, tinynv_tlsf_t *va_alloc, tinynv_dma_t *dma, int uncached,
+                        tinynv_vmap_t *out) {
+  memset(out, 0, sizeof(*out));
+  out->dma = *dma;
+  out->in_sysmem = 1;
+  out->size = (uint64_t)dma->npages * TINYNV_MAP_PAGE;
+  out->nranges = (int)dma->npages;
+  if (!dma->npages || !(out->ranges = calloc(dma->npages, sizeof(*out->ranges)))) {
+    mm->dev->pci->dma_free(mm->dev->pci, &out->dma);
+    memset(out, 0, sizeof(*out));
+    return tinynv_fail("out of memory for imported sysmem ranges");
+  }
+  for (size_t i = 0; i < dma->npages; i++)
+    out->ranges[i] = (tinynv_paddr_range_t){.paddr = dma->pages[i], .size = TINYNV_MAP_PAGE};
+  uint64_t va = tinynv_mm_alloc_va_from(mm, va_alloc, out->size, TINYNV_MAP_PAGE);
+  if (va == TINYNV_BAD_ADDR) {
+    free(out->ranges);
+    mm->dev->pci->dma_free(mm->dev->pci, &out->dma);
+    memset(out, 0, sizeof(*out));
+    return -1;
+  }
+  out->va = va;
+  uint32_t pte_flags = TINYNV_PTE_SYSMEM | (uncached ? TINYNV_PTE_UNCACHED : 0);
+  if (tinynv_mm_map_range(mm, root, va, out->size, out->ranges, out->nranges, pte_flags)) {
+    tinynv_va_ledger_free(va, out->size);
+    tinynv_tlsf_release(va_alloc, va);
+    free(out->ranges);
+    mm->dev->pci->dma_free(mm->dev->pci, &out->dma);
+    memset(out, 0, sizeof(*out));
+    return -1;
+  }
+  return 0;
+}
+
 static void free_one_queue_mem(fw_session_t *s, fw_chan_q_t *q) {
   tinynv_mm_t *mm = &s->core->gpu.mm;
   for (int i = 0; i < q->ngrctx; i++) {
@@ -625,6 +661,7 @@ int fw_session_begin(fw_core_t *core, uint32_t session_seq, fw_session_t *s) {
   s->core = core;
   s->session_seq = session_seq;
   s->slot = slot;
+  s->recv_fd = -1;
   s->next_res_handle = 1;
   s->vram_limit = core->client_vram_limit;
   if (core->max_clients > 1) {
@@ -889,10 +926,64 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
     return 0;
   }
 
+  case RM_CMD_SYSMEM_IMPORT: {
+    if (resp_buf_cap < sizeof(fw_rm_sysmem_alloc_resp_t)) {
+      return set_err(resp, FW_RM_ERR_NOBUFS, "response buffer too small", resp_payload, resp_buf_cap);
+    }
+    if (s->recv_fd < 0) return set_err(resp, FW_RM_ERR_INVALID, "SYSMEM_IMPORT needs the buffer's fd", resp_payload, resp_buf_cap);
+    uint64_t size = req->a0;
+    int uncached = ((uint32_t)req->a1 & FW_RM_SYSMEM_UNCACHED) != 0;
+    if (!size || (size & (TINYNV_MAP_PAGE - 1u)) || size > (1ull << 40)) {
+      return set_err(resp, FW_RM_ERR_INVALID, "invalid import size", resp_payload, resp_buf_cap);
+    }
+    /* an import pins no new memory, but it takes a slot of the kext's like an allocation does */
+    if (s->core->max_clients > 1 &&
+        s->nsysmem_allocs >= (FW_DMA_POOL_SLOTS - FW_DMA_RESERVED_SLOTS) / s->core->max_clients) {
+      return set_err(resp, FW_RM_ERR_NOMEM, "session DMA quota exceeded", resp_payload, resp_buf_cap);
+    }
+    tinynv_dma_t dma;
+    int rc = fw_core_dma_import(s->core, s->recv_fd, (size_t)size, &dma);
+    if (rc != FW_RM_OK) return set_err(resp, rc, tinynv_last_error(), resp_payload, resp_buf_cap);
+    fw_res_alloc_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.imported = 1;
+    if (map_imported(mm, s->root_pd, s->va, &dma, uncached, &rec.vmap)) {
+      return set_err(resp, mm->wedged ? FW_RM_ERR_IO : FW_RM_ERR_NOMEM, tinynv_last_error(), resp_payload, resp_buf_cap);
+    }
+    rec.handle = s->next_res_handle++;
+    if (append_res(&s->sysmem_allocs, &s->nsysmem_allocs, &s->cap_sysmem_allocs, &rec)) {
+      tinynv_mm_vmap_free_as(mm, s->root_pd, s->va, &rec.vmap);
+      return set_err(resp, FW_RM_ERR_NOMEM, "out of memory tracking sysmem import", resp_payload, resp_buf_cap);
+    }
+    fw_rm_sysmem_alloc_resp_t sr = {
+        .handle = rec.handle,
+        .gpu_va = rec.vmap.va,
+        .actual_size = rec.vmap.size,
+    };
+    memcpy(resp_payload, &sr, sizeof(sr));
+    resp->payload_len = sizeof(sr);
+    resp->r0 = rec.handle;
+    resp->r1 = rec.vmap.va;
+    return 0;
+  }
+
+  case RM_CMD_SYSMEM_EXPORT: {
+    ssize_t idx = find_res(s->sysmem_allocs, s->nsysmem_allocs, req->a0);
+    if (idx < 0) return set_err(resp, FW_RM_ERR_NOENT, "unknown sysmem handle", resp_payload, resp_buf_cap);
+    if (s->sysmem_allocs[idx].imported) {
+      return set_err(resp, FW_RM_ERR_INVALID, "an imported buffer is exported by its own card", resp_payload, resp_buf_cap);
+    }
+    int fd = fw_core_dma_export_fd(&s->sysmem_allocs[idx].vmap.dma);
+    if (fd < 0) return set_err(resp, FW_RM_ERR_UNSUPPORTED, "DMA buffer has no exportable fd", resp_payload, resp_buf_cap);
+    resp->r0 = s->sysmem_allocs[idx].vmap.size;
+    if (send_fd_out) *send_fd_out = fd;
+    return 0;
+  }
+
   case RM_CMD_SYSMEM_FREE: {
     ssize_t idx = find_res(s->sysmem_allocs, s->nsysmem_allocs, req->a0);
     if (idx < 0) return set_err(resp, FW_RM_ERR_NOENT, "unknown sysmem handle", resp_payload, resp_buf_cap);
-    s->sysmem_used -= s->sysmem_allocs[idx].vmap.size;
+    if (!s->sysmem_allocs[idx].imported) s->sysmem_used -= s->sysmem_allocs[idx].vmap.size;
     tinynv_mm_vmap_free_as(mm, s->root_pd, s->va, &s->sysmem_allocs[idx].vmap);
     s->sysmem_allocs[idx] = s->sysmem_allocs[--s->nsysmem_allocs];
     if (mm->wedged) return set_err(resp, FW_RM_ERR_IO, tinynv_last_error(), resp_payload, resp_buf_cap);

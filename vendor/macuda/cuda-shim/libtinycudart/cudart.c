@@ -48,7 +48,18 @@ static char* canon(const char* mangled){
   *o=0; free(d); return out;
 }
 
-static tinynv_device_t g_dev; static tinynv_stream_t g_default_stream; static atomic_int g_init;
+// SEVERAL CARDS IN ONE PROCESS (2026-12-07). One context per CUDA ordinal: the card's driver handle and its default
+// stream, opened the first time that ordinal is used. The current device is per thread, as CUDA's is; a thread that
+// never chose one follows the process default, which is whatever was selected before the first context opened (so a
+// program that picks its card once, from any thread, before using it behaves exactly as when there was only one).
+typedef struct { tinynv_device_t dev; tinynv_stream_t stream; atomic_int init; int nodev; } ctx_t;
+static ctx_t g_ctx[TINYNV_MAX_DEVICES];
+static _Thread_local int t_ordinal = -1;
+static atomic_int g_any_init;
+static ctx_t *cur(void);
+int tinycudart_current_device(void);
+#define g_dev (cur()->dev)
+#define g_default_stream (cur()->stream)
 static int stats_on(void); static void stats_dump(void);
 static int g_init_prof = -1;
 static int init_prof_on(void){ if (g_init_prof<0){ const char* v=getenv("TINYCUDART_INIT_PROFILE"); g_init_prof=(v&&*v=='1'); } return g_init_prof; }
@@ -67,10 +78,10 @@ static void finsert(const void* p, tinynv_kernel_t k, const char* name){
   func_t* f=flookup(p); if (f){ f->k=k; return; }
   size_t i=fslot(p,g_fcap); while (g_funcs[i].hostfun) i=(i+1)&(g_fcap-1); g_funcs[i].hostfun=p; g_funcs[i].k=k; g_funcs[i].name=name; g_nfuncs++;
 }
-// classic-ABI launch state (globals for the scaffold; real impl = thread-local)
-static dim3 g_grid, g_block; static size_t g_shmem; static tinynv_stream_t g_stream;
-static unsigned char g_params[4096]; static size_t g_params_len;
-static cudaError_t g_lasterr = cudaSuccess;
+// classic-ABI launch state and the last error: per thread, as in CUDA (one thread per card launches concurrently)
+static _Thread_local dim3 g_grid, g_block; static _Thread_local size_t g_shmem; static _Thread_local tinynv_stream_t g_stream;
+static _Thread_local unsigned char g_params[4096]; static _Thread_local size_t g_params_len;
+static _Thread_local cudaError_t g_lasterr = cudaSuccess;
 
 typedef struct {
   char socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
@@ -81,10 +92,43 @@ typedef struct {
 static pthread_once_t g_catalog_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_device_lock = PTHREAD_MUTEX_INITIALIZER;
 static runtime_card_t *g_cards;
-static int g_card_count, g_managed, g_nodev;
-static atomic_int g_ordinal;
+static int g_card_count, g_managed;
+static atomic_int g_ordinal;   // the process default device
+
+// TINYCUDART_DEVICES=/sock/a,/sock/b: the CUDA devices, in order, instead of the server's manifest. The same socket may
+// appear twice: each entry is a session of its own, so one card serves as two devices - how a multi-card program is
+// exercised with one card. TINYCUDART_DEVICE_MIB caps the memory each reports (sessions on one card share its VRAM).
+static int devices_from_env(void) {
+  const char *list = getenv("TINYCUDART_DEVICES");
+  if (!list || !*list) return 0;
+  g_managed = 1;
+  const char *cap = getenv("TINYCUDART_DEVICE_MIB");
+  const size_t cap_bytes = cap && *cap ? (size_t)strtoull(cap, NULL, 10) << 20 : 0;
+  char buf[2048];
+  snprintf(buf, sizeof buf, "%s", list);
+  for (char *save = NULL, *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+    runtime_card_t card;
+    memset(&card, 0, sizeof card);
+    if (g_card_count >= TINYNV_MAX_DEVICES || strlen(t) >= sizeof card.socket) break;
+    if (tinynv_probe_socket(t, &card.props, &card.free_mem) != TINYNV_OK || !card.props.cc_major) {
+      fprintf(stderr, "[tinycudart] TINYCUDART_DEVICES: cannot read CUDA%d on %s: %s\n", g_card_count, t, tinynv_last_error());
+      break;
+    }
+    if (cap_bytes && card.props.total_mem > cap_bytes) card.props.total_mem = cap_bytes;
+    if (card.free_mem > card.props.total_mem) card.free_mem = card.props.total_mem;
+    snprintf(card.socket, sizeof card.socket, "%s", t);
+    runtime_card_t *l = realloc(g_cards, (size_t)(g_card_count + 1) * sizeof(card));
+    if (!l) break;
+    g_cards = l;
+    g_cards[g_card_count++] = card;
+  }
+  fprintf(stderr, "[tinycudart] %d CUDA device%s from TINYCUDART_DEVICES%s\n", g_card_count, g_card_count == 1 ? "" : "s",
+          cap_bytes ? " (memory capped by TINYCUDART_DEVICE_MIB)" : "");
+  return 1;
+}
 
 static void discover_cards(void) {
+  if (devices_from_env()) return;
   const char *sock = getenv("TINYNV_SOCKET");
   if (!sock || !*sock) sock = getenv("TINYNV_FW_SOCK");
   const char *server = getenv("TINYNV_FW_SERVER");
@@ -151,48 +195,65 @@ static void discover_cards(void) {
   fclose(file);
 }
 
-/* One compute context per process. Discovery and host-side module registration
- * must leave the context unattached until the application chooses its ordinal. */
-static void ensure_init(void){
-  if (atomic_load_explicit(&g_init, memory_order_acquire)) return;
-  pthread_once(&g_catalog_once, discover_cards);
-  pthread_mutex_lock(&g_device_lock);
-  if (g_init) {
-    pthread_mutex_unlock(&g_device_lock);
-    return;
-  }
-  double t0=init_prof_on()?tinycudart_now_ns():0;
-  const char *sock = g_managed && g_card_count ? g_cards[g_ordinal].socket : NULL;
-  if ((g_managed && !sock) || tinynv_init_socket(sock)!=TINYNV_OK ||
-      tinynv_device_get(&g_dev,0)!=TINYNV_OK || tinynv_stream_create(g_dev,&g_default_stream)!=TINYNV_OK){
-    if (sock) fprintf(stderr,"[tinycudart] cannot attach CUDA%d on %s: %s\n", g_ordinal, sock, tinynv_last_error());
-    else if (!g_managed) fprintf(stderr,"[tinycudart] driver init failed: %s -- reporting no CUDA devices\n", tinynv_last_error());
-    g_nodev=1;
-    g_dev=NULL;
-    atomic_store_explicit(&g_init, 1, memory_order_release);
-    pthread_mutex_unlock(&g_device_lock);
-    return;
-  }
-  tinycudart_hostpool_init(g_dev);
+/* One compute context per CUDA ordinal. Discovery and host-side module registration leave every context unattached
+ * until the application uses that ordinal. */
+static void register_lent_kernels(tinynv_device_t dev) {
   // Lend the driver a copy kernel for downloads (libtinycudart/copy1d.cu): a download served by a kernel on the compute
   // engine has no copy-engine handoff at the token boundary. Registration alone changes nothing; the driver takes the
   // path only under TINYNV_DOWNLOAD_VIA_COMPUTE=1 and names it at start-up. A refusal is loud and leaves the copy engine.
-  { extern unsigned char copy1d_cubin[]; extern unsigned int copy1d_cubin_len; tinynv_module_t mod=NULL; tinynv_kernel_t k=NULL; tinynv_status_t r;
-    if ((r=tinynv_module_load(g_dev,copy1d_cubin,copy1d_cubin_len,&mod))!=TINYNV_OK || (r=tinynv_get_kernel(mod,"tinycudart_copy1d",&k))!=TINYNV_OK ||
-        (r=tinynv_set_download_kernel(g_dev,k,256,16))!=TINYNV_OK)
-      fprintf(stderr,"[tinycudart] the download kernel was not registered (%s): downloads stay on the copy engine\n", tinynv_last_error()); }
-  // And the keep-alive kernel (libtinycudart/keepalive.cu): one warp polling a host flag, launched by the driver after a
-  // synchronisation under TINYNV_KEEPALIVE=1 so the compute engine stays scheduled across a token boundary.
-  { extern unsigned char keepalive_cubin[]; extern unsigned int keepalive_cubin_len; tinynv_module_t mod=NULL; tinynv_kernel_t k=NULL; tinynv_status_t r;
-    if ((r=tinynv_module_load(g_dev,keepalive_cubin,keepalive_cubin_len,&mod))!=TINYNV_OK || (r=tinynv_get_kernel(mod,"tinynv_keepalive",&k))!=TINYNV_OK ||
-        (r=tinynv_set_keepalive_kernel(g_dev,k))!=TINYNV_OK)
-      fprintf(stderr,"[tinycudart] the keep-alive kernel was not registered (%s): TINYNV_KEEPALIVE would do nothing\n", tinynv_last_error()); }
-  fprintf(stderr,"[tinycudart] libtinynv build %s\n", tinynv_build_id());  // a stale binary announces itself (B's 4892427)
-  if (t0) g_prof_ensure_ns += tinycudart_now_ns() - t0;
-  atexit(stats_dump);   // always: the flushed-sync count below prints whenever it is non-zero; the rest only with TINYCUDART_STATS=1
-  atomic_store_explicit(&g_init, 1, memory_order_release);
-  pthread_mutex_unlock(&g_device_lock);
+  // (A module belongs to no card, so one load serves every card; each card is lent the kernel itself.)
+  static tinynv_kernel_t k1, k2; static int loaded;
+  if (!loaded) {
+    loaded = 1;
+    { extern unsigned char copy1d_cubin[]; extern unsigned int copy1d_cubin_len; tinynv_module_t mod=NULL;
+      if (tinynv_module_load(dev,copy1d_cubin,copy1d_cubin_len,&mod)!=TINYNV_OK || tinynv_get_kernel(mod,"tinycudart_copy1d",&k1)!=TINYNV_OK) k1=NULL; }
+    // And the keep-alive kernel (libtinycudart/keepalive.cu): one warp polling a host flag, launched by the driver after a
+    // synchronisation under TINYNV_KEEPALIVE=1 so the compute engine stays scheduled across a token boundary.
+    { extern unsigned char keepalive_cubin[]; extern unsigned int keepalive_cubin_len; tinynv_module_t mod=NULL;
+      if (tinynv_module_load(dev,keepalive_cubin,keepalive_cubin_len,&mod)!=TINYNV_OK || tinynv_get_kernel(mod,"tinynv_keepalive",&k2)!=TINYNV_OK) k2=NULL; }
+  }
+  if (!k1 || tinynv_set_download_kernel(dev,k1,256,16)!=TINYNV_OK)
+    fprintf(stderr,"[tinycudart] the download kernel was not registered (%s): downloads stay on the copy engine\n", tinynv_last_error());
+  if (!k2 || tinynv_set_keepalive_kernel(dev,k2)!=TINYNV_OK)
+    fprintf(stderr,"[tinycudart] the keep-alive kernel was not registered (%s): TINYNV_KEEPALIVE would do nothing\n", tinynv_last_error());
 }
+
+static ctx_t *ensure_ctx(int ord){
+  if (ord < 0 || ord >= TINYNV_MAX_DEVICES) ord = 0;
+  ctx_t *c = &g_ctx[ord];
+  if (atomic_load_explicit(&c->init, memory_order_acquire)) return c;
+  pthread_once(&g_catalog_once, discover_cards);
+  pthread_mutex_lock(&g_device_lock);
+  if (c->init) {
+    pthread_mutex_unlock(&g_device_lock);
+    return c;
+  }
+  double t0=init_prof_on()?tinycudart_now_ns():0;
+  const char *sock = g_managed && ord < g_card_count ? g_cards[ord].socket : NULL;
+  if ((g_managed && !sock) || tinynv_device_open(ord, sock, &c->dev)!=TINYNV_OK ||
+      tinynv_stream_create(c->dev,&c->stream)!=TINYNV_OK){
+    if (sock) fprintf(stderr,"[tinycudart] cannot attach CUDA%d on %s: %s\n", ord, sock, tinynv_last_error());
+    else if (!g_managed) fprintf(stderr,"[tinycudart] driver init failed: %s -- reporting no CUDA devices\n", tinynv_last_error());
+    c->nodev=1;
+    c->dev=NULL;
+    atomic_store_explicit(&c->init, 1, memory_order_release);
+    pthread_mutex_unlock(&g_device_lock);
+    return c;
+  }
+  register_lent_kernels(c->dev);
+  if (!atomic_load(&g_any_init)) {
+    fprintf(stderr,"[tinycudart] libtinynv build %s\n", tinynv_build_id());  // a stale binary announces itself (B's 4892427)
+    atexit(stats_dump);   // always: the flushed-sync count below prints whenever it is non-zero; the rest only with TINYCUDART_STATS=1
+  }
+  if (ord > 0 || g_managed) fprintf(stderr,"[tinycudart] CUDA%d attached%s%s\n", ord, sock ? " on " : "", sock ? sock : "");
+  if (t0) g_prof_ensure_ns += tinycudart_now_ns() - t0;
+  atomic_store(&g_any_init, 1);
+  atomic_store_explicit(&c->init, 1, memory_order_release);
+  pthread_mutex_unlock(&g_device_lock);
+  return c;
+}
+static ctx_t *cur(void){ return ensure_ctx(tinycudart_current_device()); }
+static void ensure_init(void){ (void)cur(); }
 // accessors for the sibling libraries (libtinycublas)
 tinynv_device_t tinycudart_device(void){ ensure_init(); return g_dev; }
 tinynv_stream_t tinycudart_default_stream(void){ ensure_init(); return g_default_stream; }
@@ -391,7 +452,10 @@ cudaError_t cudaLaunch(const void* func){
 // handed the copy engine a host address as a GPU address, and gsp-rm reported an mmu fault (PolyStrata on Intel macOS).
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-typedef struct { uint64_t va, size; } devrange_t;
+// Each range carries the ordinal of the card it is on. Two cards' sessions have address spaces of their own, so the
+// same address can be a buffer on each: where it matters (a free, which card a pointer is on) the current card's
+// range wins, and otherwise the only card that has one.
+typedef struct { uint64_t va, size; int dev; } devrange_t;
 static devrange_t *g_devr; static size_t g_ndevr, g_devr_cap;
 static pthread_mutex_t g_devr_lock = PTHREAD_MUTEX_INITIALIZER;
 static void devrange_add(uint64_t va, uint64_t size) {
@@ -402,14 +466,29 @@ static void devrange_add(uint64_t va, uint64_t size) {
     if (!n) { pthread_mutex_unlock(&g_devr_lock); return; }
     g_devr = n; g_devr_cap = c;
   }
-  g_devr[g_ndevr++] = (devrange_t){va, size};
+  g_devr[g_ndevr++] = (devrange_t){va, size, tinycudart_current_device()};
   pthread_mutex_unlock(&g_devr_lock);
 }
-static void devrange_del(uint64_t va) {
+static void devrange_del_on(uint64_t va, int dev) {
   pthread_mutex_lock(&g_devr_lock);
-  for (size_t i = 0; i < g_ndevr; i++) if (g_devr[i].va == va) { g_devr[i] = g_devr[--g_ndevr]; break; }
+  for (size_t i = 0; i < g_ndevr; i++) if (g_devr[i].va == va && g_devr[i].dev == dev) { g_devr[i] = g_devr[--g_ndevr]; break; }
   pthread_mutex_unlock(&g_devr_lock);
 }
+static void devrange_del(uint64_t va) { devrange_del_on(va, tinycudart_current_device()); }
+// The card a device address is on: the current card if it has a range holding p, else the first card that does; -1
+// for an address no cudaMalloc (or mapped host block) of this process covers.
+int tinycudart_device_of(const void *p) {
+  uint64_t v = (uint64_t)(uintptr_t)p;
+  int me = tinycudart_current_device(), found = -1;
+  pthread_mutex_lock(&g_devr_lock);
+  for (size_t i = 0; i < g_ndevr; i++)
+    if (v >= g_devr[i].va && v < g_devr[i].va + g_devr[i].size) { if (g_devr[i].dev == me) { found = me; break; } if (found < 0) found = g_devr[i].dev; }
+  pthread_mutex_unlock(&g_devr_lock);
+  return found;
+}
+// A context by ordinal, for the sibling files (a copy or a free on the card that owns the memory).
+tinynv_device_t tinycudart_device_on(int ord) { ctx_t *c = ensure_ctx(ord); return c->dev; }
+tinynv_stream_t tinycudart_default_stream_on(int ord) { ctx_t *c = ensure_ctx(ord); return c->stream; }
 int tinycudart_device_owns(const void *p) {
   uint64_t v = (uint64_t)(uintptr_t)p;
   pthread_mutex_lock(&g_devr_lock);
@@ -447,8 +526,13 @@ cudaError_t cudaFree(void* p){ { extern void tinycudart_capture_note(const char*
   ensure_init();
   if (!g_dev) return g_lasterr=cudaErrorNoDevice;
   if (!p) return g_lasterr=cudaSuccess;
-  tinynv_status_t fs=tinynv_free(g_dev,(tinynv_devptr_t)p);
-  if (fs==TINYNV_OK) devrange_del((uint64_t)(uintptr_t)p);
+  // On the card that owns it, which need not be the current one (a free after switching away from its card)
+  int owner = tinycudart_device_of(p);
+  if (owner < 0) owner = tinycudart_current_device();
+  ctx_t *oc = ensure_ctx(owner);
+  if (!oc->dev) return g_lasterr=cudaErrorNoDevice;
+  tinynv_status_t fs=tinynv_free(oc->dev,(tinynv_devptr_t)p);
+  if (fs==TINYNV_OK) devrange_del_on((uint64_t)(uintptr_t)p, owner);
   return g_lasterr=(fs==TINYNV_OK?cudaSuccess:cudaErrorUnknown); }
 cudaError_t cudaMemcpy(void* dst,const void* src,size_t n,int kind){ { extern void tinycudart_capture_note(const char*); tinycudart_capture_note("cudaMemcpy (synchronous)"); } tinycudart_count_sync();
   if (tinycudart_trace()) fprintf(stderr,"[trace] memcpy kind=%d %zu bytes (sync)\n", kind, n);
@@ -475,22 +559,19 @@ const char* cudaGetErrorString(cudaError_t e){
 }
 cudaError_t cudaSetDevice(int d){
   pthread_once(&g_catalog_once, discover_cards);
-  pthread_mutex_lock(&g_device_lock);
   int count = g_managed ? g_card_count : 1;
-  cudaError_t rc = cudaSuccess;
-  if (d < 0 || d >= count) rc = cudaErrorInvalidDevice;
-  else if (g_init && d != g_ordinal) {
-    fprintf(stderr, "[tinycudart] this process has initialized CUDA%d and cannot switch to CUDA%d\n", g_ordinal, d);
-    rc = cudaErrorNotSupported;
-  } else {
-    g_ordinal = d;
-  }
+  if (d < 0 || d >= count || d >= TINYNV_MAX_DEVICES) return g_lasterr = cudaErrorInvalidDevice;
+  t_ordinal = d;
+  // Before any card is attached the choice is also the process default, which threads that never choose follow.
+  pthread_mutex_lock(&g_device_lock);
+  if (!atomic_load(&g_any_init)) atomic_store(&g_ordinal, d);
   pthread_mutex_unlock(&g_device_lock);
-  return rc;
+  return cudaSuccess;
 }
 
 int tinycudart_current_device(void) {
-  return atomic_load_explicit(&g_ordinal, memory_order_relaxed);
+  int o = t_ordinal;
+  return o >= 0 ? o : atomic_load_explicit(&g_ordinal, memory_order_relaxed);
 }
 
 cudaError_t cudaGetDevice(int *d){
@@ -502,8 +583,7 @@ cudaError_t cudaGetDevice(int *d){
 static int device_count(void) {
   pthread_once(&g_catalog_once, discover_cards);
   if (g_managed) return g_card_count;
-  ensure_init();
-  return g_nodev ? 0 : tinynv_device_count();
+  return ensure_ctx(0)->nodev ? 0 : 1;   // no manifest: the one card the environment names (or the null device)
 }
 
 tinynv_status_t tinycudart_query_device(int ordinal, tinynv_device_props_t *p, size_t *free_mem) {
@@ -573,6 +653,18 @@ static int host_register_on(void) {   // TINYCUDART_HOST_REGISTER=0: cudaHostReg
 }
 void tinycudart_devrange_add(uint64_t va, uint64_t size) { devrange_add(va, size); }
 void tinycudart_devrange_del(uint64_t va) { devrange_del(va); }
+void tinycudart_devrange_add_on(uint64_t va, uint64_t size, int dev) {
+  pthread_mutex_lock(&g_devr_lock);
+  if (g_ndevr == g_devr_cap) {
+    size_t c = g_devr_cap ? g_devr_cap * 2 : 256;
+    devrange_t *n = realloc(g_devr, c * sizeof(*n));
+    if (!n) { pthread_mutex_unlock(&g_devr_lock); return; }
+    g_devr = n; g_devr_cap = c;
+  }
+  g_devr[g_ndevr++] = (devrange_t){va, size, dev};
+  pthread_mutex_unlock(&g_devr_lock);
+}
+void tinycudart_devrange_del_on(uint64_t va, int dev) { devrange_del_on(va, dev); }
 static cudaError_t host_alloc_kind(void **p, size_t n, int mapped) {
   ensure_init(); if(!g_dev) return g_lasterr=cudaErrorNoDevice; if(!p) return g_lasterr=cudaErrorInvalidValue;
   int rc = mapped ? tinycudart_host_alloc_mapped(n,p) : tinycudart_host_alloc(n,p);
@@ -589,7 +681,10 @@ cudaError_t cudaFreeHost(void* p){ ensure_init(); return g_lasterr=(tinycudart_h
 // keeps working, its reads and writes land in the pages the card sees. Whole 4 KB pages: a range that does not start or
 // end on one takes its neighbours' bytes along, which is harmless while nothing else registers them (an overlapping
 // registration is refused, as CUDA refuses one). cudaHostUnregister puts ordinary private pages back, with the contents.
-typedef struct { unsigned char *base; size_t len; const void *user; size_t n; uint64_t dev; void *handle; void *alias; int mapped; } hostreg_t;
+// dev[c] / handle[c]: the block's GPU address on card c and what frees that mapping; `home` is the card it was
+// allocated on, and another card maps it the first time a pointer into it is asked for there.
+typedef struct { unsigned char *base; size_t len; const void *user; size_t n; uint64_t dev[TINYNV_MAX_DEVICES];
+                 void *handle[TINYNV_MAX_DEVICES]; void *alias; int mapped; unsigned mask; int home; } hostreg_t;
 static hostreg_t *g_reg; static size_t g_nreg, g_reg_cap;
 static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static int range_readable(mach_vm_address_t a, mach_vm_address_t end) {
@@ -603,12 +698,31 @@ static int range_readable(mach_vm_address_t a, mach_vm_address_t end) {
   }
   return 1;
 }
+// (caller holds g_reg_lock) the registration mapped into card `ord` too, if it is not yet
+static int hostreg_map_on(hostreg_t *r, int ord) {
+  if (r->mask & (1u << ord)) return 0;
+  ctx_t *oc = ensure_ctx(ord), *hc = ensure_ctx(r->home);
+  tinynv_devptr_t dev = 0; void *handle = NULL;
+  if (!oc->dev || !hc->dev || tinynv_host_map_on(hc->dev, r->handle[r->home], oc->dev, &dev, &handle) != TINYNV_OK) {
+    static int told;
+    if (told++ < 4) fprintf(stderr, "[tinycudart] registered host memory of CUDA%d (%zu MB) could not be mapped into CUDA%d as well: %s\n",
+                            r->home, r->len >> 20, ord, tinynv_last_error());
+    return -1;
+  }
+  r->dev[ord] = (uint64_t)dev; r->handle[ord] = handle; r->mask |= 1u << ord;
+  tinycudart_devrange_add_on((uint64_t)dev, r->len, ord);
+  return 0;
+}
 int tinycudart_hostreg_devptr(const void *p, uint64_t *dev) {
   const unsigned char *c = p;
+  const int ord = tinycudart_current_device();
   int rc = -1;
   pthread_mutex_lock(&g_reg_lock);
   for (size_t i = 0; i < g_nreg; i++)
-    if (g_reg[i].mapped && c >= g_reg[i].base && c < g_reg[i].base + g_reg[i].len) { *dev = g_reg[i].dev + (uint64_t)(c - g_reg[i].base); rc = 0; break; }
+    if (g_reg[i].mapped && c >= g_reg[i].base && c < g_reg[i].base + g_reg[i].len) {
+      if (hostreg_map_on(&g_reg[i], ord) == 0) { *dev = g_reg[i].dev[ord] + (uint64_t)(c - g_reg[i].base); rc = 0; }
+      break;
+    }
   pthread_mutex_unlock(&g_reg_lock);
   return rc;
 }
@@ -636,7 +750,7 @@ cudaError_t cudaHostRegister(void* p, size_t n, unsigned flags){
     g_reg = nr; g_reg_cap = c;
   }
   if (!want_map) {
-    g_reg[g_nreg++] = (hostreg_t){base, len, p, n, 0, NULL, NULL, 0};
+    g_reg[g_nreg++] = (hostreg_t){.base = base, .len = len, .user = p, .n = n};
     pthread_mutex_unlock(&g_reg_lock);
     if (tinycudart_trace()) fprintf(stderr,"[trace] host register %p+%zu (copies only, not mapped)\n", p, n);
     return g_lasterr=cudaSuccess;
@@ -648,16 +762,19 @@ cudaError_t cudaHostRegister(void* p, size_t n, unsigned flags){
     return g_lasterr=cudaErrorMemoryAllocation;
   }
   memcpy(h, base, len);
-  mach_vm_address_t tgt = (mach_vm_address_t)b; vm_prot_t cur = 0, max = 0;
+  mach_vm_address_t tgt = (mach_vm_address_t)b; vm_prot_t cprot = 0, max = 0;
   kern_return_t kr = mach_vm_remap(mach_task_self(), &tgt, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                                   (mach_vm_address_t)(uintptr_t)h, FALSE, &cur, &max, VM_INHERIT_SHARE);
+                                   (mach_vm_address_t)(uintptr_t)h, FALSE, &cprot, &max, VM_INHERIT_SHARE);
   if (kr != KERN_SUCCESS || tgt != (mach_vm_address_t)b) {
     pthread_mutex_unlock(&g_reg_lock);
     fprintf(stderr, "[tinycudart] cudaHostRegister: remapping %zu bytes at %p failed (kr=%d)\n", len, (void *)base, kr);
     tinynv_host_free_mapped(g_dev, handle);
     return g_lasterr=cudaErrorInvalidValue;
   }
-  g_reg[g_nreg++] = (hostreg_t){base, len, p, n, (uint64_t)dev, handle, h, 1};
+  { const int home = tinycudart_current_device();
+    hostreg_t r = {.base = base, .len = len, .user = p, .n = n, .alias = h, .mapped = 1, .mask = 1u << home, .home = home};
+    r.dev[home] = (uint64_t)dev; r.handle[home] = handle;
+    g_reg[g_nreg++] = r; }
   pthread_mutex_unlock(&g_reg_lock);
   devrange_add((uint64_t)dev, len);
   if (tinycudart_trace()) fprintf(stderr,"[trace] host register %p+%zu -> dev %#llx\n", p, n, (unsigned long long)dev);
@@ -683,8 +800,14 @@ cudaError_t cudaHostUnregister(void* p){
     return g_lasterr=cudaErrorUnknown;   // the mapping stays registered-in-fact; nothing is freed under it
   }
   memcpy(r.base, r.alias, r.len);
-  devrange_del(r.dev);
-  tinynv_host_free_mapped(g_dev, r.handle);
+  // every card's mapping, the home card's last (the others are views of its pages)
+  for (int c = 0; c < TINYNV_MAX_DEVICES; c++) {
+    if (c == r.home || !(r.mask & (1u << c))) continue;
+    devrange_del_on(r.dev[c], c);
+    tinynv_host_free_mapped(ensure_ctx(c)->dev, r.handle[c]);
+  }
+  devrange_del_on(r.dev[r.home], r.home);
+  tinynv_host_free_mapped(ensure_ctx(r.home)->dev, r.handle[r.home]);
   return g_lasterr=(se==cudaSuccess?cudaSuccess:se);
 }
 cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned flags){

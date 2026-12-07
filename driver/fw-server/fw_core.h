@@ -64,6 +64,9 @@ int fw_core_shutdown(fw_core_t *core);
 
 /* Extract the exportable POSIX shm/memfd descriptor from a tinynv_dma_t, or -1. */
 int fw_core_dma_export_fd(const tinynv_dma_t *dma);
+/* Pin another process's shared host buffer (fd, size bytes) for this card: 0, or a FW_RM_ERR_* code. Freed through
+ * the device's dma_free like any other DMA buffer, which leaves the memory as it is. */
+int fw_core_dma_import(fw_core_t *core, int fd, size_t size, tinynv_dma_t *out);
 
 /* Query DMA pool stats from platform ops. */
 void fw_core_dma_stats(fw_core_t *core, size_t *total_slots, size_t *in_use_slots, size_t *pinned_bytes);

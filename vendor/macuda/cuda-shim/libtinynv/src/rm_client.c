@@ -60,9 +60,42 @@ static int drain_exact(int fd, size_t len) {
   return 0;
 }
 
+/* Sends the request header with fd attached (SCM_RIGHTS), then whatever of it the first sendmsg did not take. */
+static int send_with_fd(int sock, const void *buf, size_t len, int fd) {
+  struct iovec iov = {.iov_base = (void *)buf, .iov_len = len};
+  union {
+    struct cmsghdr align;
+    char bytes[CMSG_SPACE(sizeof(int))];
+  } control;
+  memset(&control, 0, sizeof(control));
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                       .msg_controllen = sizeof(control.bytes)};
+  struct cmsghdr *h = CMSG_FIRSTHDR(&msg);
+  h->cmsg_level = SOL_SOCKET;
+  h->cmsg_type = SCM_RIGHTS;
+  h->cmsg_len = CMSG_LEN(sizeof(int));
+  memcpy(CMSG_DATA(h), &fd, sizeof(fd));
+  ssize_t w;
+  do {
+    w = sendmsg(sock, &msg, 0);
+  } while (w < 0 && errno == EINTR);
+  if (w <= 0) return -1;
+  return (size_t)w < len ? send_all(sock, (const uint8_t *)buf + w, len - (size_t)w) : 0;
+}
+
+static int rm_rpc_fd(tinynv_rm_client_t *c, int send_fd, uint16_t cmd, uint32_t flags, uint64_t a0, uint64_t a1,
+                     uint64_t a2, const void *req_payload, uint32_t req_len,
+                     fw_rm_resp_t *resp_out, void *resp_payload, size_t resp_cap, int *recv_fd_out);
+
 static int rm_rpc(tinynv_rm_client_t *c, uint16_t cmd, uint32_t flags, uint64_t a0, uint64_t a1, uint64_t a2,
                   const void *req_payload, uint32_t req_len,
                   fw_rm_resp_t *resp_out, void *resp_payload, size_t resp_cap, int *recv_fd_out) {
+  return rm_rpc_fd(c, -1, cmd, flags, a0, a1, a2, req_payload, req_len, resp_out, resp_payload, resp_cap, recv_fd_out);
+}
+
+static int rm_rpc_fd(tinynv_rm_client_t *c, int send_fd, uint16_t cmd, uint32_t flags, uint64_t a0, uint64_t a1,
+                     uint64_t a2, const void *req_payload, uint32_t req_len,
+                     fw_rm_resp_t *resp_out, void *resp_payload, size_t resp_cap, int *recv_fd_out) {
   if (!c || c->fd < 0) return tinynv_fail("rm_client: socket is not open");
   if (c->broken) return tinynv_fail("rm_client: connection to tinygpu-fw-server was lost");
 
@@ -76,7 +109,7 @@ static int rm_rpc(tinynv_rm_client_t *c, uint16_t cmd, uint32_t flags, uint64_t 
       .a1 = a1,
       .a2 = a2,
   };
-  if (send_all(c->fd, &req, sizeof(req)) < 0 ||
+  if ((send_fd >= 0 ? send_with_fd(c->fd, &req, sizeof(req), send_fd) : send_all(c->fd, &req, sizeof(req))) < 0 ||
       (req_len > 0 && req_payload && send_all(c->fd, req_payload, req_len) < 0)) {
     c->broken = 1;
     return tinynv_fail("rm_client: send failed for cmd %#x (%s)", cmd, strerror(errno));
@@ -385,6 +418,42 @@ int tinynv_rm_sysmem_alloc(tinynv_rm_client_t *c, uint64_t size, int uncached, i
   out->dma.va = va;
   out->dma.size = (size_t)sr.actual_size;
   tinynv_dma_bind_host(&out->dma);
+  return 0;
+}
+
+int tinynv_rm_sysmem_export(tinynv_rm_client_t *c, const tinynv_vmap_t *m, int *fd_out) {
+  if (!c || !m || !m->rm_handle || !fd_out) return tinynv_fail("rm_client: invalid sysmem export arguments");
+  *fd_out = -1;
+  if (!(c->info.caps_mask & FW_RM_CAP_SYSMEM_IMPORT))
+    return tinynv_fail("rm_client: this tinygpu-fw-server cannot share host memory between cards (no SYSMEM_EXPORT); "
+                       "install a newer one");
+  fw_rm_resp_t resp;
+  int fd = -1;
+  if (rm_rpc(c, RM_CMD_SYSMEM_EXPORT, 0, m->rm_handle, 0, 0, NULL, 0, &resp, NULL, 0, &fd)) {
+    if (fd >= 0) close(fd);
+    return -1;
+  }
+  if (fd < 0) return tinynv_fail("rm_client: SYSMEM_EXPORT returned no fd");
+  *fd_out = fd;
+  return 0;
+}
+
+int tinynv_rm_sysmem_import(tinynv_rm_client_t *c, int fd, uint64_t size, int uncached, tinynv_vmap_t *out) {
+  if (!c || !out || fd < 0 || !size) return tinynv_fail("rm_client: invalid sysmem import arguments");
+  memset(out, 0, sizeof(*out));
+  if (!(c->info.caps_mask & FW_RM_CAP_SYSMEM_IMPORT))
+    return tinynv_fail("rm_client: this tinygpu-fw-server cannot share host memory between cards (no SYSMEM_IMPORT); "
+                       "install a newer one");
+  fw_rm_resp_t resp;
+  fw_rm_sysmem_alloc_resp_t sr;
+  if (rm_rpc_fd(c, fd, RM_CMD_SYSMEM_IMPORT, 0, round_up_u64(size, TINYNV_MAP_PAGE),
+                uncached ? FW_RM_SYSMEM_UNCACHED : 0, 0, NULL, 0, &resp, &sr, sizeof(sr), NULL) ||
+      resp.payload_len != sizeof(sr))
+    return -1;
+  out->va = sr.gpu_va;
+  out->size = sr.actual_size;
+  out->in_sysmem = 1;
+  out->rm_handle = sr.handle; /* no host mapping of its own: the host side is the owner card's */
   return 0;
 }
 

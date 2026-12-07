@@ -43,6 +43,10 @@ void tinynv_rm_vram_free(tinynv_rm_client_t *c, tinynv_vmap_t *m);
 int tinynv_rm_sysmem_alloc(tinynv_rm_client_t *c, uint64_t size, int uncached, int zero, int map_va,
                            tinynv_vmap_t *out);
 void tinynv_rm_sysmem_free(tinynv_rm_client_t *c, tinynv_vmap_t *m);
+/* Share a sysmem buffer with another card: the owner's server hands its fd out again (export), and the other card's
+ * server pins it and maps it into that session (import, freed with tinynv_rm_sysmem_free). The caller closes fd. */
+int tinynv_rm_sysmem_export(tinynv_rm_client_t *c, const tinynv_vmap_t *m, int *fd_out);
+int tinynv_rm_sysmem_import(tinynv_rm_client_t *c, int fd, uint64_t size, int uncached, tinynv_vmap_t *out);
 
 /* Unified buffer allocation matching tinynv_mm_alloc_buffer semantics. */
 int tinynv_rm_alloc_buffer(tinynv_rm_client_t *c, uint64_t size, int host, int cpu_access,

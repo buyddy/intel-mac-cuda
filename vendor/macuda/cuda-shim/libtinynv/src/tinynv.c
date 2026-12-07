@@ -67,6 +67,15 @@ struct tinynv_device {
 
   tinynv_alloc_t *allocs;
   int nallocs, cap_allocs;
+
+  // SEVERAL CARDS IN ONE PROCESS (2026-12-07). Each card is a slot of g_devs with its own firmware-server session, its
+  // own queues and its own lock: two host threads driving two cards never wait on each other. `index` is the slot,
+  // which the runtime keeps equal to the CUDA ordinal. `ready` is set once a boot has finished, so the calls on the hot
+  // path can see the card is up without taking the process-wide boot lock.
+  int index;
+  int opened;
+  pthread_mutex_t lock;
+  _Atomic int ready;
 };
 
 struct tinynv_module {
@@ -76,15 +85,17 @@ struct tinynv_module {
   tinynv_cubin_t cubin;
   // The cubin's code and constants in device memory. One upload for the whole module: the layout is a property of the
   // cubin, not of a kernel, so every kernel in it shares these bytes and differs only in where its own code sits.
-  tinynv_exec_module_t loaded;
-  int is_loaded;
+  // ONE UPLOAD PER CARD. The module itself (its parsed cubin, its kernels) belongs to no card; each card it is launched
+  // on gets its own copy of the image the first time, with its own __device__ data, as CUDA gives every device its own.
+  tinynv_exec_module_t loaded[TINYNV_MAX_DEVICES];
+  int is_loaded[TINYNV_MAX_DEVICES];
   // THE NULL DEVICE'S "DEVICE MEMORY" FOR THIS MODULE: its laid-out image in host memory, built on the first global
   // lookup. The null device's malloc hands out host memory too, so a global's address here is a host pointer a
   // caller's copies can read and write - consistent with every other pointer the null device gives out.
   uint8_t *host_image;
   size_t host_len;
   // A MODULE WITHOUT KERNELS has no image to place its globals in; each global it is asked for gets a buffer of its own.
-  struct { char *name; tinynv_devptr_t va; size_t size; } *orphan;
+  struct { char *name; tinynv_devptr_t va; size_t size; tinynv_device_t dev; } *orphan;
   int norphan;
 };
 
@@ -98,7 +109,8 @@ struct tinynv_kernel {
 struct tinynv_stream { tinynv_device_t dev; uint64_t submitted; };
 struct tinynv_event { tinynv_device_t dev; uint64_t value; };
 
-static struct tinynv_device g_dev;
+static struct tinynv_device g_devs[TINYNV_MAX_DEVICES];
+#define g_dev g_devs[0]   // slot 0: the card tinynv_init / tinynv_init_socket open, as before
 static int g_inited;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -122,31 +134,37 @@ static void announce(tinynv_device_t d) {
 // so the teardown registers itself the moment there is a card to put down.
 static volatile sig_atomic_t g_broken_sig = 0;
 
-static void put_the_card_down(void) {
-  if (!g_dev.booted) return;
-  g_dev.booted = 0;
-  g_dev.torn_down = 1;
+static void put_one_card_down(struct tinynv_device *d) {
+  if (!d->booted) return;
+  d->booted = 0;
+  atomic_store(&d->ready, 0);
+  d->torn_down = 1;
 #ifdef __linux__
-  if (!g_dev.rm && g_dev.gpu.mm.leaked_n)
+  if (!d->rm && d->gpu.mm.leaked_n)
     fprintf(stderr, "libtinynv: %llu bytes in %llu mappings were leaked rather than reused, because the mmu never "
                     "acknowledged their invalidate. The card was not asked for memory again after that.\n",
-            (unsigned long long)g_dev.gpu.mm.leaked_bytes, (unsigned long long)g_dev.gpu.mm.leaked_n);
+            (unsigned long long)d->gpu.mm.leaked_bytes, (unsigned long long)d->gpu.mm.leaked_n);
 #endif
-  if (g_dev.exec_ready) {
-    if (!g_broken_sig) tinynv_exec_idle(&g_dev.exec);
-    g_dev.exec.torn_down = 1;
-    tinynv_exec_fini(&g_dev.exec);
-    g_dev.exec_ready = 0;
+  if (d->exec_ready) {
+    if (!g_broken_sig) tinynv_exec_idle(&d->exec);
+    d->exec.torn_down = 1;
+    tinynv_exec_fini(&d->exec);
+    d->exec_ready = 0;
   }
-  if (g_dev.rm) {
-    tinynv_rm_client_close(g_dev.rm, !g_broken_sig);
-    g_dev.rm = NULL;
+  if (d->rm) {
+    tinynv_rm_client_close(d->rm, !g_broken_sig);
+    d->rm = NULL;
   }
 #ifdef __linux__
   else {
-    tinynv_gpu_close(&g_dev.gpu);      // unload (Ampere), then the mastering clear, then the frees - see gpu.c
+    tinynv_gpu_close(&d->gpu);      // unload (Ampere), then the mastering clear, then the frees - see gpu.c
   }
 #endif
+}
+
+// Every card this process opened, however many.
+static void put_the_card_down(void) {
+  for (int i = 0; i < TINYNV_MAX_DEVICES; i++) put_one_card_down(&g_devs[i]);
 }
 
 // The same teardown, for the ways out that are not an exit.
@@ -260,7 +278,8 @@ static void quiesce_and_continue(int sig) {
   int broken = (sig == SIGSEGV || sig == SIGBUS || sig == SIGABRT);
   if (broken) g_broken_sig = 1;
 #ifdef __linux__
-  if (g_dev.booted && !g_dev.rm && (broken || !g_dev.exec_ready)) tinynv_dev_quiesce(&g_dev.gpu.dev);
+  for (int i = 0; i < TINYNV_MAX_DEVICES; i++)
+    if (g_devs[i].booted && !g_devs[i].rm && (broken || !g_devs[i].exec_ready)) tinynv_dev_quiesce(&g_devs[i].gpu.dev);
 #endif
   if (sig == SIGSEGV || sig == SIGBUS || sig == SIGABRT) tinynv_dump_host_writes(sig);
   put_the_card_down();
@@ -281,6 +300,15 @@ static void catch_the_ways_out(void) {
   for (size_t i = 0; i < sizeof(g_caught) / sizeof(*g_caught); i++) sigaction(g_caught[i], &sa, &g_prev[i]);
 }
 
+// Once per process, however many cards boot: one atexit handler and one set of signal handlers put all of them down.
+static void arm_teardown(void) {
+  static int armed;
+  if (armed) return;
+  armed = 1;
+  atexit(put_the_card_down);
+  catch_the_ways_out();
+}
+
 static double tinynv_wall_ms(void) {
   struct timeval tv;
   gettimeofday(&tv, NULL);
@@ -298,8 +326,7 @@ static int device_boot(tinynv_device_t d) {
     int prof = prof_e && *prof_e == '1';
     double tb0 = prof ? tinynv_wall_ms() : 0.0;
     d->booted = 1;
-    atexit(put_the_card_down);
-    catch_the_ways_out();
+    arm_teardown();
 #define BOOT_STAGE_RM(call) do { if (call) { d->boot_failed = 1; snprintf(d->boot_error, sizeof d->boot_error, "%s", tinynv_last_error()); \
     fprintf(stderr, "libtinynv: fw-server session stage failed: %s\n", d->boot_error); return tinynv_fail("%s", d->boot_error); } } while (0)
     const char *split_e = getenv("TINYNV_SPLIT_CTXSHARE");
@@ -326,16 +353,16 @@ static int device_boot(tinynv_device_t d) {
       } else {
         fprintf(stderr, "libtinynv: sensors are on (tinygpu-fw-server, %s)\n", e ? "was asked for" : "the default");
       } }
-    fprintf(stderr, "libtinynv: connected to tinygpu-fw-server (%s, session %u, zero cold-boot)\n",
-            d->rm->info.chip_name, d->rm->info.session_seq);
+    fprintf(stderr, "libtinynv: CUDA%d connected to tinygpu-fw-server (%s, session %u, zero cold-boot)\n",
+            d->index, d->rm->info.chip_name, d->rm->info.session_seq);
+    atomic_store_explicit(&d->ready, 1, memory_order_release);
     return 0;
   }
 
 #ifdef __linux__
   if (tinynv_gpu_open(&d->gpu, &d->pci)) return -1;
   d->booted = 1; // from here the card is live and must be put down even if a later stage fails
-  atexit(put_the_card_down);
-  catch_the_ways_out();
+  arm_teardown();
 // Said out loud as well as recorded: tinynv_fail STORES its message and returns -1 without printing, so a failure
 // inside a boot stage used to leave this function with nothing on the terminal at all - and the first symptom was a
 // memcpy to NULL several thousand lines of log later, in a function that was only ever the victim.
@@ -422,6 +449,7 @@ static int device_boot(tinynv_device_t d) {
       fprintf(stderr, "libtinynv: sensors are off (was asked for); tinynv-smi will have nothing to read\n");
     }
   }
+  atomic_store_explicit(&d->ready, 1, memory_order_release);
   return 0;
 #else
   return tinynv_fail("no tinygpu-fw-server session (in-process boot removed)");
@@ -429,6 +457,7 @@ static int device_boot(tinynv_device_t d) {
 }
 
 static int booted(tinynv_device_t d) {
+  if (atomic_load_explicit(&d->ready, memory_order_acquire)) return 0;   // up, and not put down since
   pthread_mutex_lock(&g_lock);
   int rc = device_boot(d);
   pthread_mutex_unlock(&g_lock);
@@ -442,14 +471,20 @@ static tinynv_alloc_t *find_alloc(tinynv_device_t d, uint64_t va) {
 
 tinynv_device_t tinynv_runtime_device(void) { return &g_dev; }
 
-tinynv_status_t tinynv_init(void) { return tinynv_init_socket(NULL); }
+// Every slot's lock is valid from the start (a zeroed pthread mutex is not one on macOS), so a handle to a slot that
+// was never opened - the runtime registers modules against slot 0 before choosing a card - is still safe to lock.
+__attribute__((constructor)) static void init_slot_locks(void) {
+  for (int i = 0; i < TINYNV_MAX_DEVICES; i++) { pthread_mutex_init(&g_devs[i].lock, NULL); g_devs[i].index = i; }
+}
 
-tinynv_status_t tinynv_init_socket(const char *socket_path) {
-  pthread_mutex_lock(&g_lock);
-  if (g_inited) { pthread_mutex_unlock(&g_lock); return TINYNV_OK; }
-  memset(&g_dev, 0, sizeof(g_dev));
-  // A real device when one can be opened: tinygpu-fw-server over TNRM socket on macOS (TINYNV_FW_SERVER /
-  // TINYNV_SOCKET / TINYNV_FW_SOCK), or sysfs on Linux (TINYNV_PCI). With none set, runs as the null device.
+// Open one slot: a real device when one can be opened - tinygpu-fw-server over its TNRM socket on macOS
+// (TINYNV_FW_SERVER / TINYNV_SOCKET / TINYNV_FW_SOCK), or sysfs on Linux (TINYNV_PCI) - and the null device when none
+// is named. Under g_lock. A slot whose open failed stays the null device, as slot 0 always did.
+static tinynv_status_t open_slot(struct tinynv_device *d, int index, const char *socket_path) {
+  memset(d, 0, sizeof(*d));
+  pthread_mutex_init(&d->lock, NULL);
+  d->index = index;
+  d->opened = 1;
   const char *sock = socket_path ? socket_path : getenv("TINYNV_SOCKET");
   if (sock && !*sock) sock = NULL;
   const char *fw_sock_env = getenv("TINYNV_FW_SOCK");
@@ -467,12 +502,9 @@ tinynv_status_t tinynv_init_socket(const char *socket_path) {
 #ifdef __linux__
       && !bdf
 #endif
-     ) {
-    g_inited = 1;
-    pthread_mutex_unlock(&g_lock);
+     )
     return tinynv_fail("in-process/broker mode was removed; use tinygpu-fw-server (TINYNV_FW_SERVER=1 / TINYNV_SOCKET)"),
            TINYNV_ERR_NODEV;
-  }
 
   int want_fw_server = (sock != NULL) || (fw_sock_env != NULL) ||
                        (fw_server && *fw_server && strcmp(fw_server, "0") != 0) ||
@@ -481,39 +513,69 @@ tinynv_status_t tinynv_init_socket(const char *socket_path) {
     const char *fw_sock = sock ? sock : (fw_sock_env ? fw_sock_env : FW_RM_DEFAULT_SOCK);
     const char *prof_e = getenv("TINYCUDART_INIT_PROFILE");
     double ti0 = (prof_e && *prof_e == '1') ? tinynv_wall_ms() : 0.0;
-    if (!tinynv_rm_client_open(fw_sock, &g_dev.rm)) g_dev.has_pci = 1;
+    if (!tinynv_rm_client_open(fw_sock, &d->rm)) d->has_pci = 1;
     if (ti0 > 0.0) {
       fprintf(stderr, "[tinynv] rm_client_open profile: %.1f ms\n", tinynv_wall_ms() - ti0);
     }
-    if (!g_dev.has_pci) {
-      g_inited = 1;
-      pthread_mutex_unlock(&g_lock);
+    if (!d->has_pci)
       return tinynv_fail("tinygpu-fw-server unavailable on %s: %s", fw_sock, tinynv_last_error()), TINYNV_ERR_NODEV;
-    }
-    g_inited = 1;
-    pthread_mutex_unlock(&g_lock);
     return TINYNV_OK;
   }
 
 #ifdef __linux__
-  if (bdf && !tinynv_pci_open_sysfs(bdf, &g_dev.pci)) g_dev.has_pci = 1;
-  if (!g_dev.has_pci && bdf) {
-    g_inited = 1;
-    pthread_mutex_unlock(&g_lock);
+  if (bdf && !tinynv_pci_open_sysfs(bdf, &d->pci)) d->has_pci = 1;
+  if (!d->has_pci && bdf)
     return tinynv_fail("a gpu was named but could not be opened: %s", tinynv_last_error()), TINYNV_ERR_NODEV;
-  }
 #endif
-  g_inited = 1;
-  pthread_mutex_unlock(&g_lock);
   return TINYNV_OK;
 }
 
-int tinynv_device_count(void) { return 1; } // one device, real or null
+tinynv_status_t tinynv_init(void) { return tinynv_init_socket(NULL); }
+
+tinynv_status_t tinynv_init_socket(const char *socket_path) {
+  pthread_mutex_lock(&g_lock);
+  if (g_inited) { pthread_mutex_unlock(&g_lock); return TINYNV_OK; }
+  tinynv_status_t rc = g_dev.opened ? TINYNV_OK : open_slot(&g_dev, 0, socket_path);
+  g_inited = 1;
+  pthread_mutex_unlock(&g_lock);
+  return rc;
+}
+
+tinynv_status_t tinynv_device_open(int ordinal, const char *socket_path, tinynv_device_t *out) {
+  if (ordinal < 0 || ordinal >= TINYNV_MAX_DEVICES || !out)
+    return tinynv_fail("device_open: slot %d is outside 0..%d", ordinal, TINYNV_MAX_DEVICES - 1), TINYNV_ERR_INVALID;
+  struct tinynv_device *d = &g_devs[ordinal];
+  pthread_mutex_lock(&g_lock);
+  tinynv_status_t rc = TINYNV_OK;
+  if (!d->opened) {
+    rc = open_slot(d, ordinal, socket_path);
+    if (rc != TINYNV_OK) d->opened = 0;   // may be tried again
+  }
+  if (ordinal == 0) g_inited = 1;
+  pthread_mutex_unlock(&g_lock);
+  if (rc == TINYNV_OK) *out = d;
+  return rc;
+}
+
+int tinynv_device_index(tinynv_device_t d) { return d ? d->index : -1; }
+tinynv_device_t tinynv_stream_device(tinynv_stream_t s) { return s ? s->dev : NULL; }
+tinynv_device_t tinynv_event_device(tinynv_event_t e) { return e ? e->dev : NULL; }
+
+// The slots opened so far, counted up to the highest (at least one: slot 0, real or null).
+int tinynv_device_count(void) {
+  int n = 1;
+  for (int i = 1; i < TINYNV_MAX_DEVICES; i++) if (g_devs[i].opened) n = i + 1;
+  return n;
+}
 
 tinynv_status_t tinynv_device_get(tinynv_device_t *out, int ordinal) {
-  if (ordinal != 0) return TINYNV_ERR_NODEV;
-  if (!g_inited && tinynv_init() != TINYNV_OK) return TINYNV_ERR_DRIVER;
-  *out = &g_dev;
+  if (ordinal < 0 || ordinal >= TINYNV_MAX_DEVICES) return TINYNV_ERR_NODEV;
+  if (ordinal == 0) {
+    if (!g_inited && tinynv_init() != TINYNV_OK) return TINYNV_ERR_DRIVER;
+  } else if (!g_devs[ordinal].opened) {
+    return TINYNV_ERR_NODEV;
+  }
+  *out = &g_devs[ordinal];
   return TINYNV_OK;
 }
 
@@ -608,8 +670,15 @@ tinynv_status_t tinynv_module_load(tinynv_device_t d, const void *cubin, size_t 
 // selftest): the null device never uploads a module, so the real drain is not reachable without a card. Nothing else
 // assigns it.
 static int module_drained(tinynv_module_t m) {
-  if (!m->is_loaded || m->dev->torn_down || !m->dev->booted) return 0;
-  return tinynv_exec_idle(&m->dev->exec);
+  for (int i = 0; i < TINYNV_MAX_DEVICES; i++) {
+    struct tinynv_device *d = &g_devs[i];
+    if (!m->is_loaded[i] || d->torn_down || !d->booted) continue;
+    pthread_mutex_lock(&d->lock);
+    int rc = tinynv_exec_idle(&d->exec);
+    pthread_mutex_unlock(&d->lock);
+    if (rc) return rc;
+  }
+  return 0;
 }
 int (*tinynv_module_unload_drain)(tinynv_module_t) = module_drained;
 
@@ -627,14 +696,16 @@ tinynv_status_t tinynv_module_unload(tinynv_module_t m) {
                 "running; the module, its code and its kernels stay loaded - unload it again once the device is idle", why);
     return TINYNV_ERR_DRIVER;
   }
-  if (m->is_loaded && !m->dev->torn_down) {
-    if (m->dev->rm) tinynv_exec_unload_rm(m->dev->rm, &m->loaded);
+  for (int i = 0; i < TINYNV_MAX_DEVICES; i++) {
+    struct tinynv_device *d = &g_devs[i];
+    if (!m->is_loaded[i] || d->torn_down) continue;
+    if (d->rm) tinynv_exec_unload_rm(d->rm, &m->loaded[i]);
 #ifdef __linux__
-    else tinynv_exec_unload(&m->dev->gpu.mm, &m->loaded);
+    else tinynv_exec_unload(&d->gpu.mm, &m->loaded[i]);
 #endif
   }
   for (int i = 0; i < m->norphan; i++) {
-    if (!m->dev->torn_down) tinynv_free(m->dev, m->orphan[i].va);
+    if (!m->orphan[i].dev->torn_down) tinynv_free(m->orphan[i].dev, m->orphan[i].va);
     free(m->orphan[i].name);
   }
   free(m->orphan);
@@ -652,9 +723,10 @@ int tinynv_module_globals(tinynv_module_t m, char ***names) {
   return tinynv_cubin_objects(&m->cubin, names);
 }
 
-static tinynv_status_t orphan_global(tinynv_module_t m, const char *name, tinynv_devptr_t *addr, size_t *size) {
+static tinynv_status_t orphan_global(tinynv_device_t dev, tinynv_module_t m, const char *name, tinynv_devptr_t *addr,
+                                     size_t *size) {
   for (int i = 0; i < m->norphan; i++)
-    if (!strcmp(m->orphan[i].name, name)) { *addr = m->orphan[i].va; *size = m->orphan[i].size; return TINYNV_OK; }
+    if (m->orphan[i].dev == dev && !strcmp(m->orphan[i].name, name)) { *addr = m->orphan[i].va; *size = m->orphan[i].size; return TINYNV_OK; }
   const uint8_t *src = NULL;
   uint64_t sz = 0;
   if (tinynv_cubin_global_init(&m->cubin, name, &src, &sz)) return TINYNV_ERR_INVALID;
@@ -662,23 +734,24 @@ static tinynv_status_t orphan_global(tinynv_module_t m, const char *name, tinynv
   if (!grown) return TINYNV_ERR_OOM;
   m->orphan = grown;
   tinynv_devptr_t va = 0;
-  tinynv_status_t s = tinynv_malloc(m->dev, sz ? (size_t)sz : 1, &va);
+  tinynv_status_t s = tinynv_malloc(dev, sz ? (size_t)sz : 1, &va);
   if (s != TINYNV_OK) return s;
   uint8_t *init = calloc(1, sz ? (size_t)sz : 1);
-  if (!init) { tinynv_free(m->dev, va); return TINYNV_ERR_OOM; }
+  if (!init) { tinynv_free(dev, va); return TINYNV_ERR_OOM; }
   if (src) memcpy(init, src, (size_t)sz);
   int bad = 0;
-  if (m->dev->has_pci) {   // (tinynv_malloc booted the device)
-    pthread_mutex_lock(&g_lock);
-    bad = tinynv_exec_upload(&m->dev->exec, (uint64_t)va, init, sz ? (size_t)sz : 1);
-    pthread_mutex_unlock(&g_lock);
+  if (dev->has_pci) {   // (tinynv_malloc booted the device)
+    pthread_mutex_lock(&dev->lock);
+    bad = tinynv_exec_upload(&dev->exec, (uint64_t)va, init, sz ? (size_t)sz : 1);
+    pthread_mutex_unlock(&dev->lock);
   }
   else memcpy((void *)(uintptr_t)va, init, sz ? (size_t)sz : 1);
   free(init);
-  if (bad) { tinynv_free(m->dev, va); return TINYNV_ERR_DRIVER; }
+  if (bad) { tinynv_free(dev, va); return TINYNV_ERR_DRIVER; }
   m->orphan[m->norphan].name = strdup(name);
   m->orphan[m->norphan].va = va;
   m->orphan[m->norphan].size = (size_t)sz;
+  m->orphan[m->norphan].dev = dev;
   m->norphan++;
   *addr = va;
   *size = (size_t)sz;
@@ -689,23 +762,29 @@ static tinynv_status_t orphan_global(tinynv_module_t m, const char *name, tinynv
 // symbol's own, never guessed. On a card the module's image goes across first if no launch has taken it yet, exactly
 // as the first launch would (one upload per module), so the address is where the bytes really are.
 tinynv_status_t tinynv_get_global(tinynv_module_t m, const char *name, tinynv_devptr_t *addr, size_t *size) {
-  if (!m || !name || !addr || !size) return TINYNV_ERR_INVALID;
+  if (!m) return TINYNV_ERR_INVALID;
+  return tinynv_get_global_on(m->dev, m, name, addr, size);
+}
+
+tinynv_status_t tinynv_get_global_on(tinynv_device_t d, tinynv_module_t m, const char *name, tinynv_devptr_t *addr,
+                                     size_t *size) {
+  if (!d || !m || !name || !addr || !size) return TINYNV_ERR_INVALID;
   uint64_t off = 0, sz = 0;
-  if (!m->cubin.nkernels) return orphan_global(m, name, addr, size);
+  if (!m->cubin.nkernels) return orphan_global(d, m, name, addr, size);
   if (tinynv_cubin_global(&m->cubin, name, &off, &sz)) return TINYNV_ERR_INVALID;
-  tinynv_device_t d = m->dev;
   if (d->has_pci) {
     if (booted(d)) return TINYNV_ERR_DRIVER;
-    pthread_mutex_lock(&g_lock);
-    if (!m->is_loaded) {
-      if (tinynv_exec_load(&d->exec, &m->cubin, m->cubin.kernels[0].name, &m->loaded)) {
-        pthread_mutex_unlock(&g_lock);
+    const int di = d->index;
+    pthread_mutex_lock(&d->lock);
+    if (!m->is_loaded[di]) {
+      if (tinynv_exec_load(&d->exec, &m->cubin, m->cubin.kernels[0].name, &m->loaded[di])) {
+        pthread_mutex_unlock(&d->lock);
         return TINYNV_ERR_DRIVER;
       }
-      m->is_loaded = 1;
+      m->is_loaded[di] = 1;
     }
-    uint64_t base = m->loaded.mem.va, len = m->loaded.layout.len;
-    pthread_mutex_unlock(&g_lock);
+    uint64_t base = m->loaded[di].mem.va, len = m->loaded[di].layout.len;
+    pthread_mutex_unlock(&d->lock);
     if (off + sz > len)
       return tinynv_fail("global '%s' at %llu+%llu falls outside the %llu byte image", name, (unsigned long long)off,
                          (unsigned long long)sz, (unsigned long long)len), TINYNV_ERR_DRIVER;
@@ -781,11 +860,11 @@ tinynv_status_t tinynv_malloc(tinynv_device_t d, size_t n, tinynv_devptr_t *out)
   announce(d);
   if (d->has_pci) {
     if (booted(d)) return TINYNV_ERR_DRIVER;
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&d->lock);
     if (d->nallocs == d->cap_allocs) {
       int cap = d->cap_allocs ? d->cap_allocs * 2 : 16;
       tinynv_alloc_t *a = realloc(d->allocs, (size_t)cap * sizeof(*a));
-      if (!a) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_OOM; }
+      if (!a) { pthread_mutex_unlock(&d->lock); return TINYNV_ERR_OOM; }
       d->allocs = a;
       d->cap_allocs = cap;
     }
@@ -811,13 +890,13 @@ tinynv_status_t tinynv_malloc(tinynv_device_t d, size_t n, tinynv_devptr_t *out)
 #endif
     tinynv_va_tag_set(NULL);
     if (mrc) {
-      pthread_mutex_unlock(&g_lock);
+      pthread_mutex_unlock(&d->lock);
       return TINYNV_ERR_OOM;
     }
     a->va = a->map.va;
     d->nallocs++;
     *out = (tinynv_devptr_t)a->va;
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&d->lock);
     return TINYNV_OK;
   }
   // Aligned, and it is a guarantee rather than a convenience. Callers above this line lay tensors out from a buffer's
@@ -903,14 +982,14 @@ tinynv_status_t tinynv_free(tinynv_device_t d, tinynv_devptr_t p) {
   if (d->has_pci) {
     // freeing after the card is down is not an error; there is simply nothing left to give back
     if (d->torn_down) return TINYNV_OK;
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&d->lock);
     // Work is submitted without waiting now, so a buffer being freed may still be under a kernel that has not run. CUDA
     // makes cudaFree synchronising for exactly this reason; unmapping memory an engine is reading is not something to
     // leave to the caller's discipline.
-    if (d->booted && tinynv_exec_idle(&d->exec)) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_DRIVER; }
+    if (d->booted && tinynv_exec_idle(&d->exec)) { pthread_mutex_unlock(&d->lock); return TINYNV_ERR_DRIVER; }
     tinynv_alloc_t *a = find_alloc(d, (uint64_t)p);
     if (!a) {
-      pthread_mutex_unlock(&g_lock);
+      pthread_mutex_unlock(&d->lock);
       // A pointer into the middle of an allocation, or one already freed. Saying so beats freeing something else.
       return tinynv_fail("free: %#llx is not the base of any allocation", (unsigned long long)p), TINYNV_ERR_INVALID;
     }
@@ -919,7 +998,7 @@ tinynv_status_t tinynv_free(tinynv_device_t d, tinynv_devptr_t p) {
     else tinynv_vmap_free(&d->gpu.mm, &a->map);
 #endif
     *a = d->allocs[--d->nallocs];
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&d->lock);
     return TINYNV_OK;
   }
   free((void *)(uintptr_t)p);
@@ -937,12 +1016,14 @@ tinynv_status_t tinynv_free(tinynv_device_t d, tinynv_devptr_t p) {
 // timeline and the command buffers with launches and allocations, so two threads would have handed the same command
 // buffer to the engine twice. Nothing nests - the public entry points take this and the internals never do - so a plain
 // mutex is enough.
-#define WITH_LOCK(expr) ({ pthread_mutex_lock(&g_lock); int rc_ = (expr); pthread_mutex_unlock(&g_lock); rc_; })
+// One lock per card since 2026-12-07: everything above is per card (its queues, its staging buffers, its session), and
+// two cards driven from two threads must not wait on each other. The boot still takes the process-wide g_lock.
+#define WITH_DLOCK(dev, expr) ({ pthread_mutex_lock(&(dev)->lock); int rc_ = (expr); pthread_mutex_unlock(&(dev)->lock); rc_; })
 
 tinynv_status_t tinynv_memcpy_htod(tinynv_stream_t s, tinynv_devptr_t dst, const void *src, size_t n) {
   if (ON_GPU(s)) {
     NEED_GPU(s);
-    return WITH_LOCK(tinynv_exec_upload(&s->dev->exec, (uint64_t)dst, src, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+    return WITH_DLOCK(s->dev, tinynv_exec_upload(&s->dev->exec, (uint64_t)dst, src, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
   }
   memcpy((void *)(uintptr_t)dst, src, n);
   return TINYNV_OK;
@@ -972,14 +1053,14 @@ static tinynv_status_t download_by_kernel(tinynv_stream_t s, void *dst, uint64_t
                                                    (unsigned long long)blocks), TINYNV_ERR_INVALID;
     // The kernel WRITES into the staging buffer, so anything still reading it has to be done first - an upload's
     // copy can now outlive the call that issued it.
-    if (WITH_LOCK(tinynv_exec_stage_claim(&d->exec))) return TINYNV_ERR_DRIVER;
+    if (WITH_DLOCK(d, tinynv_exec_stage_claim(&d->exec))) return TINYNV_ERR_DRIVER;
     // The driver's own launch, not the caller's: marked so the profile does not stamp it as the token's last kernel.
     tinynv_exec_set_internal(&d->exec, 1);
     tinynv_status_t rc = tinynv_launch(s, d->download_kernel, (unsigned)blocks, 1, 1, d->download_block, 1, 1, 0,
                                        params, (size_t)info.params[2].offset + 8);
     tinynv_exec_set_internal(&d->exec, 0);
     if (rc != TINYNV_OK) return rc;
-    if (WITH_LOCK(tinynv_exec_idle(&d->exec))) return TINYNV_ERR_DRIVER;
+    if (WITH_DLOCK(d, tinynv_exec_idle(&d->exec))) return TINYNV_ERR_DRIVER;
     tinynv_note_host_write(p + off, (size_t)chunk, "download by kernel: stage -> caller");
     memcpy(p + off, tinynv_exec_stage_host(&d->exec), (size_t)chunk);
   }
@@ -1033,7 +1114,7 @@ static void keepalive_launch(tinynv_stream_t s) {
   if (d->exec.launches_since_ka < TINYNV_KEEPALIVE_MIN_LAUNCHES) return;
   tinynv_kernel_info_t info;
   uint64_t flag_va = 0;
-  if (tinynv_kernel_info(d->keepalive_kernel, &info) != TINYNV_OK || WITH_LOCK(tinynv_exec_keepalive_arm(&d->exec, &flag_va))) {
+  if (tinynv_kernel_info(d->keepalive_kernel, &info) != TINYNV_OK || WITH_DLOCK(d, tinynv_exec_keepalive_arm(&d->exec, &flag_va))) {
     fprintf(stderr, "libtinynv: the keep-alive could not be armed (%s); it is off from here\n", tinynv_last_error());
     d->exec.keepalive = 0;
     return;
@@ -1045,12 +1126,12 @@ static void keepalive_launch(tinynv_stream_t s) {
   memcpy(params + info.params[1].offset, &cycles, 8);
   tinynv_exec_set_internal(&d->exec, 1);
   tinynv_status_t rc = tinynv_launch(s, d->keepalive_kernel, 1, 1, 1, 32, 1, 1, 0, params, (size_t)info.params[1].offset + 8);
-  if (rc == TINYNV_OK && WITH_LOCK(tinynv_exec_flush(&d->exec))) rc = TINYNV_ERR_DRIVER;
+  if (rc == TINYNV_OK && WITH_DLOCK(d, tinynv_exec_flush(&d->exec))) rc = TINYNV_ERR_DRIVER;
   d->exec.ka_value = d->exec.timeline;   // the keep-alive was the last thing submitted; waits up to here ignore it
   tinynv_exec_set_internal(&d->exec, 0);
   if (rc != TINYNV_OK) {
     fprintf(stderr, "libtinynv: the keep-alive launch failed (%s); it is off from here\n", tinynv_last_error());
-    WITH_LOCK((tinynv_exec_keepalive_release(&d->exec, 1), 0));
+    WITH_DLOCK(d, (tinynv_exec_keepalive_release(&d->exec, 1), 0));
     d->exec.keepalive = 0;
   }
 }
@@ -1058,14 +1139,14 @@ static void keepalive_launch(tinynv_stream_t s) {
 tinynv_status_t tinynv_graph_begin(tinynv_stream_t s) {
   if (!ON_GPU(s)) return TINYNV_ERR_UNSUPPORTED;
   NEED_GPU(s);
-  int rc = WITH_LOCK(tinynv_exec_graph_begin(&s->dev->exec));
+  int rc = WITH_DLOCK(s->dev, tinynv_exec_graph_begin(&s->dev->exec));
   return rc == 1 ? TINYNV_ERR_UNSUPPORTED : rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 tinynv_status_t tinynv_graph_end(tinynv_stream_t s, tinynv_graph_t *out) {
   if (out) *out = NULL;
   if (!ON_GPU(s) || !out) return TINYNV_ERR_UNSUPPORTED;
   tinynv_graph_rec_t *r = NULL;
-  int rc = WITH_LOCK(tinynv_exec_graph_end(&s->dev->exec, &r));
+  int rc = WITH_DLOCK(s->dev, tinynv_exec_graph_end(&s->dev->exec, &r));
   *out = (tinynv_graph_t)r;
   return rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
@@ -1073,12 +1154,12 @@ tinynv_status_t tinynv_graph_launch(tinynv_stream_t s, tinynv_graph_t g) {
   if (!ON_GPU(s) || !g) return TINYNV_ERR_INVALID;
   NEED_GPU(s);
   s->submitted++;
-  return WITH_LOCK(tinynv_exec_graph_launch(&s->dev->exec, (tinynv_graph_rec_t *)g)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+  return WITH_DLOCK(s->dev, tinynv_exec_graph_launch(&s->dev->exec, (tinynv_graph_rec_t *)g)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 void tinynv_graph_free(tinynv_stream_t s, tinynv_graph_t g) {
   if (!g || !s) return;
   s->dev->exec.torn_down = s->dev->torn_down;
-  WITH_LOCK((tinynv_exec_graph_free(&s->dev->exec, (tinynv_graph_rec_t *)g), 0));
+  WITH_DLOCK(s->dev, (tinynv_exec_graph_free(&s->dev->exec, (tinynv_graph_rec_t *)g), 0));
 }
 
 tinynv_status_t tinynv_memcpy_dtoh(tinynv_stream_t s, void *dst, tinynv_devptr_t src, size_t n) {
@@ -1093,7 +1174,7 @@ tinynv_status_t tinynv_memcpy_dtoh(tinynv_stream_t s, void *dst, tinynv_devptr_t
     // copy-end becomes a real interval because this path's release does wait for its kernel.
     tinynv_status_t rc = (s->dev->download_via_compute && s->dev->download_kernel && n)
                              ? download_by_kernel(s, dst, (uint64_t)src, n)
-                             : WITH_LOCK(tinynv_exec_download(&s->dev->exec, dst, (uint64_t)src, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+                             : WITH_DLOCK(s->dev, tinynv_exec_download(&s->dev->exec, dst, (uint64_t)src, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
     // A download waits for itself, so the engine is idle here - on a decode this is the token boundary, and the stream
     // synchronisation the caller issues next is answered without a wait. TINYNV_KEEPALIVE: keep the engine scheduled.
     // Only a download the size of the logits: the ~24 small read-backs a token are not the boundary, and a keep-alive
@@ -1144,7 +1225,7 @@ tinynv_status_t tinynv_memcpy_dtod(tinynv_stream_t s, tinynv_devptr_t dst, tinyn
       return tinynv_fail("device to device copy of %zu bytes overlaps: the copy engine has no defined order for that", n),
              TINYNV_ERR_INVALID;
     if (s->dev->exec.dtod_via_compute && s->dev->download_kernel && n) return dtod_by_kernel(s, dst, src, n);
-    return WITH_LOCK(tinynv_exec_copy(&s->dev->exec, (uint64_t)dst, (uint64_t)src, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+    return WITH_DLOCK(s->dev, tinynv_exec_copy(&s->dev->exec, (uint64_t)dst, (uint64_t)src, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
   }
   memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
   return TINYNV_OK;
@@ -1156,20 +1237,20 @@ tinynv_status_t tinynv_memset(tinynv_stream_t s, tinynv_devptr_t dst, int v, siz
     // The copy engine has a fill, and this does not use it yet: a pattern is written into the staging buffer once and
     // copied across in chunks. Correct, and one transfer per chunk more than it needs to be.
     tinynv_exec_t *ex = &s->dev->exec;
-    if (!v) return WITH_LOCK(tinynv_exec_zero(ex, (uint64_t)dst, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+    if (!v) return WITH_DLOCK(s->dev, tinynv_exec_zero(ex, (uint64_t)dst, n)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
     // held across the whole fill: the staging buffer holds the pattern, so another caller copying through it between
     // chunks would write its own bytes into the rest of this one
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&s->dev->lock);
     size_t chunk = ex->stage[0].size < n ? (size_t)ex->stage[0].size : n;
     // An upload may still have a copy reading this buffer: uploads no longer drain the device between chunks.
-    if (tinynv_exec_stage_claim(ex)) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_DRIVER; }
+    if (tinynv_exec_stage_claim(ex)) { pthread_mutex_unlock(&s->dev->lock); return TINYNV_ERR_DRIVER; }
     memset(ex->stage[0].dma.va, v, chunk);
     int bad = 0;
     for (size_t off = 0; off < n && !bad; off += chunk) {
       size_t m = n - off < chunk ? n - off : chunk;
       bad = tinynv_exec_copy(ex, (uint64_t)dst + off, ex->stage[0].va, m);
     }
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&s->dev->lock);
     return bad ? TINYNV_ERR_DRIVER : TINYNV_OK;
   }
   memset((void *)(uintptr_t)dst, v, n);
@@ -1207,9 +1288,9 @@ tinynv_status_t tinynv_host_alloc_mapped(tinynv_device_t d, size_t n, int uncach
   if (!d->rm) return tinynv_fail("host_alloc_mapped: needs the firmware server (TINYNV_FW_SERVER=1)"), TINYNV_ERR_INVALID;
   tinynv_vmap_t *m = calloc(1, sizeof(*m));
   if (!m) return TINYNV_ERR_OOM;
-  pthread_mutex_lock(&g_lock);
+  pthread_mutex_lock(&d->lock);
   int rc = tinynv_rm_sysmem_alloc(d->rm, n ? n : 1, uncached, 1, 1, m);
-  pthread_mutex_unlock(&g_lock);
+  pthread_mutex_unlock(&d->lock);
   if (rc || !m->dma.va || !m->va) {
     if (!rc) tinynv_rm_free_buffer(d->rm, m);
     free(m);
@@ -1223,12 +1304,44 @@ tinynv_status_t tinynv_host_free_mapped(tinynv_device_t d, void *handle) {
   if (!handle) return TINYNV_OK;
   if (!d->has_pci) { free(handle); return TINYNV_OK; }
   tinynv_vmap_t *m = handle;
-  pthread_mutex_lock(&g_lock);
+  pthread_mutex_lock(&d->lock);
   // a kernel still reading or writing these pages must finish before they go back (cudaFreeHost synchronises too)
-  if (d->booted && !d->torn_down && tinynv_exec_idle(&d->exec)) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_DRIVER; }
+  if (d->booted && !d->torn_down && tinynv_exec_idle(&d->exec)) { pthread_mutex_unlock(&d->lock); return TINYNV_ERR_DRIVER; }
   tinynv_rm_free_buffer(d->torn_down ? NULL : d->rm, m);
-  pthread_mutex_unlock(&g_lock);
+  pthread_mutex_unlock(&d->lock);
   free(m);
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_host_map_on(tinynv_device_t owner, void *handle, tinynv_device_t other, tinynv_devptr_t *dev,
+                                   void **other_handle) {
+  if (!owner || !other || !handle || !dev || !other_handle) return TINYNV_ERR_INVALID;
+  *dev = 0; *other_handle = NULL;
+  if (!owner->has_pci) {   // the null device's mapped memory is host memory: its "GPU address" is the pointer itself
+    *dev = (tinynv_devptr_t)(uintptr_t)handle;
+    return TINYNV_OK;
+  }
+  tinynv_vmap_t *m = handle;
+  if (owner == other) { *dev = (tinynv_devptr_t)m->va; return TINYNV_OK; }
+  if (!other->has_pci) return TINYNV_ERR_INVALID;
+  if (booted(owner) || booted(other)) return TINYNV_ERR_DRIVER;
+  if (!owner->rm || !other->rm) return tinynv_fail("host_map_on: needs the firmware server (TINYNV_FW_SERVER=1)"), TINYNV_ERR_INVALID;
+  // the owner's server hands out the buffer's fd again, and the other card's server pins the same pages and maps them
+  // into that session. Uncached on the other card: what crosses between cards is flags and exchange buffers, which a
+  // copy in that card's L2 would serve stale.
+  int fd = -1;
+  pthread_mutex_lock(&owner->lock);
+  int rc = tinynv_rm_sysmem_export(owner->rm, m, &fd);
+  pthread_mutex_unlock(&owner->lock);
+  if (rc) return TINYNV_ERR_UNSUPPORTED;
+  tinynv_vmap_t *om = calloc(1, sizeof(*om));
+  if (!om) { close(fd); return TINYNV_ERR_OOM; }
+  pthread_mutex_lock(&other->lock);
+  rc = tinynv_rm_sysmem_import(other->rm, fd, m->size, 1, om);
+  pthread_mutex_unlock(&other->lock);
+  close(fd);
+  if (rc || !om->va) { free(om); return TINYNV_ERR_OOM; }
+  *dev = (tinynv_devptr_t)om->va; *other_handle = om;
   return TINYNV_OK;
 }
 
@@ -1261,12 +1374,12 @@ int tinynv_device_gsp_free_heap(tinynv_device_t d, uint64_t *out) {
   if (booted(d)) return -1;
   if (d->rm) {
     fw_rm_gsp_info_resp_t gi;
-    if (WITH_LOCK(tinynv_rm_gsp_info(d->rm, &gi))) return -1;
+    if (WITH_DLOCK(d, tinynv_rm_gsp_info(d->rm, &gi))) return -1;
     *out = gi.free_heap;
     return 0;
   }
 #ifdef __linux__
-  return WITH_LOCK(tinynv_gsp_free_heap(&d->gpu, out));
+  return WITH_DLOCK(d, tinynv_gsp_free_heap(&d->gpu, out));
 #else
   return -1;
 #endif
@@ -1280,7 +1393,7 @@ int tinynv_device_wpr2_range(tinynv_device_t d, uint64_t *base, uint64_t *limit,
   if (booted(d)) return -1;
   if (d->rm) {
     fw_rm_gsp_info_resp_t gi;
-    if (WITH_LOCK(tinynv_rm_gsp_info(d->rm, &gi))) return -1;
+    if (WITH_DLOCK(d, tinynv_rm_gsp_info(d->rm, &gi))) return -1;
     *base = gi.wpr2_lo;
     *limit = gi.wpr2_hi ? (gi.wpr2_hi - 0x1000ull) : 0;
     *vram = gi.vram_size;
@@ -1309,7 +1422,7 @@ tinynv_status_t tinynv_sensors(tinynv_device_t d, tinynv_sensors_t *out) {
 
   if (d->rm) {
     fw_rm_sensors_resp_t sr;
-    if (WITH_LOCK(tinynv_rm_sensors_read(d->rm, &sr))) return TINYNV_ERR_DRIVER;
+    if (WITH_DLOCK(d, tinynv_rm_sensors_read(d->rm, &sr))) return TINYNV_ERR_DRIVER;
     if ((out->gpu_temp_ok = (sr.valid_mask & FW_RM_SENS_GPU_TEMP) != 0))
       out->gpu_temp_c = (double)sr.gpu_temp_mc / 1000.0;
     if ((out->mem_temp_ok = (sr.valid_mask & FW_RM_SENS_MEM_TEMP) != 0))
@@ -1339,7 +1452,7 @@ tinynv_status_t tinynv_sensors(tinynv_device_t d, tinynv_sensors_t *out) {
 
 #ifdef __linux__
   tinynv_rusd_t r;
-  if (WITH_LOCK(tinynv_gsp_sensors_read(&d->gpu, &r))) return TINYNV_ERR_DRIVER;
+  if (WITH_DLOCK(d, tinynv_gsp_sensors_read(&d->gpu, &r))) return TINYNV_ERR_DRIVER;
 
   if ((out->gpu_temp_ok = SENSOR_OK(r.temperatures[0]))) out->gpu_temp_c = rusd_celsius(r.temperatures[0].temperature);
   if ((out->mem_temp_ok = SENSOR_OK(r.temperatures[1]))) out->mem_temp_c = rusd_celsius(r.temperatures[1].temperature);
@@ -1465,7 +1578,7 @@ static void publish_sensors(tinynv_device_t d) {
 int tinynv_stream_needs_wait(tinynv_stream_t s) {
   if (!ON_GPU(s)) return 0;
   if (booted(s->dev)) return 1;   // cannot answer, so answer the safe way
-  return WITH_LOCK(tinynv_exec_needs_wait(&s->dev->exec));
+  return WITH_DLOCK(s->dev, tinynv_exec_needs_wait(&s->dev->exec));
 }
 
 tinynv_status_t tinynv_stream_flush(tinynv_stream_t s) {
@@ -1478,7 +1591,7 @@ tinynv_status_t tinynv_stream_flush(tinynv_stream_t s) {
   // model. The rate limit inside publish_sensors (four a second) bounds the cost to one read of the firmware's own
   // utilisation block; it is not a control call.
   publish_sensors(s->dev);
-  return WITH_LOCK(tinynv_exec_flush(&s->dev->exec)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+  return WITH_DLOCK(s->dev, tinynv_exec_flush(&s->dev->exec)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 
 tinynv_status_t tinynv_stream_sync(tinynv_stream_t s) {
@@ -1487,7 +1600,7 @@ tinynv_status_t tinynv_stream_sync(tinynv_stream_t s) {
   publish_sensors(s->dev);
   // exec_idle, not a bare wait on the timeline: launches may be built and not yet handed over, and those carry timeline
   // values nothing has been told to release. Waiting on one without flushing first waits out the whole timeout.
-  if (WITH_LOCK(tinynv_exec_idle(&s->dev->exec))) return TINYNV_ERR_DRIVER;
+  if (WITH_DLOCK(s->dev, tinynv_exec_idle(&s->dev->exec))) return TINYNV_ERR_DRIVER;
   // The engine is idle now and the host is about to go away and think. TINYNV_KEEPALIVE: keep it scheduled meanwhile.
   if (s->dev->exec.keepalive && s->dev->keepalive_kernel && !s->dev->torn_down) keepalive_launch(s);
   return TINYNV_OK;
@@ -1507,7 +1620,7 @@ static int event_flush(void) {
   return on;
 }
 // Hand over the chain a lazily recorded event's value is still in, so a wait or a poll for it can be answered. Under
-// g_lock. A value above the timeline is one nothing has asked the engine for yet.
+// the event's card lock. A value above the timeline is one nothing has asked the engine for yet.
 static int event_due(tinynv_event_t e) {
   tinynv_exec_t *ex = &e->dev->exec;
   return e->value > ex->timeline && ex->nchain ? tinynv_exec_flush(ex) : 0;
@@ -1530,11 +1643,11 @@ tinynv_status_t tinynv_event_record(tinynv_event_t e, tinynv_stream_t s) {
   // queue orders it. With no chain pending, nothing changes. TINYNV_EVENT_FLUSH=1 restores the flush here.
   if (s->dev->has_pci && s->dev->booted) {
     tinynv_exec_t *ex = &s->dev->exec;
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&s->dev->lock);
     int rc = 0;
     if (ex->sync || event_flush()) { rc = tinynv_exec_flush(ex); e->value = ex->timeline; }
     else e->value = ex->nchain ? ex->reserved : ex->timeline;
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&s->dev->lock);
     if (rc) return TINYNV_ERR_DRIVER;
   } else {
     e->value = s->submitted;
@@ -1543,7 +1656,7 @@ tinynv_status_t tinynv_event_record(tinynv_event_t e, tinynv_stream_t s) {
 }
 tinynv_status_t tinynv_event_sync(tinynv_event_t e) {
   if (!e || !e->dev->has_pci || !e->dev->booted) return TINYNV_OK;
-  return WITH_LOCK(event_due(e) || tinynv_exec_wait(&e->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+  return WITH_DLOCK(e->dev, event_due(e) || tinynv_exec_wait(&e->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 // Whether tinynv_event_sync would return at once, without waiting. The answer is tinynv_exec_reached - the predicate the
 // wait itself exits on - so "complete" cannot be said of work the engine has not retired. A caching allocator polls
@@ -1551,7 +1664,7 @@ tinynv_status_t tinynv_event_sync(tinynv_event_t e) {
 tinynv_status_t tinynv_event_query(tinynv_event_t e, int *complete) {
   if (!e || !complete) return TINYNV_ERR_INVALID;
   if (!e->dev->has_pci || !e->dev->booted || !e->value) { *complete = 1; return TINYNV_OK; }
-  int r = WITH_LOCK(event_due(e) ? -1 : tinynv_exec_reached(&e->dev->exec, e->value));
+  int r = WITH_DLOCK(e->dev, event_due(e) ? -1 : tinynv_exec_reached(&e->dev->exec, e->value));
   if (r < 0) return TINYNV_ERR_DRIVER;
   *complete = r;
   return TINYNV_OK;
@@ -1574,15 +1687,15 @@ tinynv_status_t tinynv_mem_info(tinynv_device_t d, uint64_t *free_bytes, uint64_
   if (booted(d)) return TINYNV_ERR_DRIVER;
   if (d->rm) {
     fw_rm_mem_info_resp_t mi;
-    if (WITH_LOCK(tinynv_rm_mem_info(d->rm, &mi))) return TINYNV_ERR_DRIVER;
+    if (WITH_DLOCK(d, tinynv_rm_mem_info(d->rm, &mi))) return TINYNV_ERR_DRIVER;
     *total_bytes = mi.pa_total;
     *free_bytes = mi.pa_free;
     return TINYNV_OK;
   }
 #ifdef __linux__
-  pthread_mutex_lock(&g_lock);
+  pthread_mutex_lock(&d->lock);
   uint64_t total = tinynv_tlsf_size(d->gpu.mm.pa.alloc), used = tinynv_tlsf_used(d->gpu.mm.pa.alloc);
-  pthread_mutex_unlock(&g_lock);
+  pthread_mutex_unlock(&d->lock);
   *total_bytes = total;
   *free_bytes = used < total ? total - used : 0;
   return TINYNV_OK;
@@ -1618,13 +1731,18 @@ tinynv_status_t tinynv_stream_wait_event(tinynv_stream_t s, tinynv_event_t e) {
   if (!ON_GPU(s) || !e) return TINYNV_OK;
   NEED_GPU(s);
   if (e->dev == s->dev && !host_event_wait()) {
-    pthread_mutex_lock(&g_lock);
+    pthread_mutex_lock(&s->dev->lock);
     // reserved, not timeline: a lazily recorded value may still be in the chain being built, ahead of all that follows
     int ordered = !s->dev->exec.sync && e->value <= s->dev->exec.reserved;
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&s->dev->lock);
     if (ordered) return TINYNV_OK;
   }
-  return WITH_LOCK(event_due(e) || tinynv_exec_wait(&s->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+  // An event of ANOTHER card is a value on that card's timeline, so it is that card's engine the host waits for (this
+  // waited on the stream's own card, which only ever had one). The host blocks until it is reached: no card here can
+  // wait on another card's semaphore, and the work queued on this stream after the call then follows it.
+  tinynv_device_t ed = e->dev;
+  if (!ed->has_pci || !ed->booted) return TINYNV_OK;
+  return WITH_DLOCK(ed, event_due(e) || tinynv_exec_wait(&ed->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 
 tinynv_status_t tinynv_launch(tinynv_stream_t s, tinynv_kernel_t k, unsigned gx, unsigned gy, unsigned gz,
@@ -1654,29 +1772,35 @@ tinynv_status_t tinynv_launch(tinynv_stream_t s, tinynv_kernel_t k, unsigned gx,
   if (s->dev->has_pci) {
     if (!s->dev->booted) NEED_GPU(s);   // the boot check takes the lock; once booted, a flag says so
     tinynv_device_t dev = s->dev;
-    pthread_mutex_lock(&g_lock);
-    // The module's image goes across once, on the first launch out of it rather than at load: a ggml cubin is megabytes
-    // of code and a run touches a fraction of it, so loading a module should not be a transfer.
-    if (!k->mod->is_loaded) {
-      if (tinynv_exec_load(&dev->exec, &k->mod->cubin, d->name, &k->mod->loaded)) {
-        pthread_mutex_unlock(&g_lock);
+    const int di = dev->index;
+    pthread_mutex_lock(&dev->lock);
+    // The module's image goes across once per card, on the first launch out of it there rather than at load: a ggml
+    // cubin is megabytes of code and a run touches a fraction of it, so loading a module should not be a transfer.
+    if (!k->mod->is_loaded[di]) {
+      if (tinynv_exec_load(&dev->exec, &k->mod->cubin, d->name, &k->mod->loaded[di])) {
+        pthread_mutex_unlock(&dev->lock);
         return TINYNV_ERR_DRIVER;
       }
-      k->mod->is_loaded = 1;
+      k->mod->is_loaded[di] = 1;
     }
-    // and this kernel's own offsets into it, which the first kernel already has from the upload
-    if (!k->has_layout) {
-      if (tinynv_cubin_image(&k->mod->cubin, d->name, 0, &k->layout)) {
-        pthread_mutex_unlock(&g_lock);
+    // and this kernel's own offsets into it, which the first kernel already has from the upload. The same for every
+    // card, worked out once: two cards' threads may arrive together, under different card locks, so it has its own.
+    if (!__atomic_load_n(&k->has_layout, __ATOMIC_ACQUIRE)) {
+      static pthread_mutex_t layout_lock = PTHREAD_MUTEX_INITIALIZER;
+      pthread_mutex_lock(&layout_lock);
+      int bad = !k->has_layout && tinynv_cubin_image(&k->mod->cubin, d->name, 0, &k->layout);
+      if (!bad) __atomic_store_n(&k->has_layout, 1, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&layout_lock);
+      if (bad) {
+        pthread_mutex_unlock(&dev->lock);
         return TINYNV_ERR_DRIVER;
       }
-      k->has_layout = 1;
     }
-    tinynv_exec_module_t m = k->mod->loaded;
+    tinynv_exec_module_t m = k->mod->loaded[di];
     m.layout = k->layout;
     uint32_t grid[3] = {gx, gy, gz}, block[3] = {bx, by, bz};
     int rc = tinynv_exec_run(&dev->exec, &m, d, grid, block, dyn_smem, params, params_len);
-    pthread_mutex_unlock(&g_lock);
+    pthread_mutex_unlock(&dev->lock);
     return rc ? TINYNV_ERR_LAUNCH : TINYNV_OK;
   }
 

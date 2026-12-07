@@ -55,6 +55,9 @@ typedef struct {
   int  (*dma_alloc)(fw_plat_t *p, size_t size, fw_plat_dma_t *out);
   void (*dma_free)(fw_plat_t *p, fw_plat_dma_t *d);
   void (*dma_stats)(fw_plat_t *p, size_t *total_slots, size_t *in_use_slots, size_t *pinned_bytes);
+  /* Optional: pin host memory another process shares by fd (size bytes from offset 0) for this device. The
+   * result is freed with dma_free, which never clears it: the memory is its owner's. */
+  int  (*dma_import)(fw_plat_t *p, int fd, size_t size, fw_plat_dma_t *out);
 
   /* Reset & bus control */
   int  (*reset_flr)(fw_plat_t *p);

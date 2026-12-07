@@ -120,12 +120,39 @@ typedef struct {
   size_t reply_size;
   size_t reply_sent;
   int send_fd;
+  int recv_fd;          /* an fd that came with the request being read (RM_CMD_SYSMEM_IMPORT), or -1 */
   int close_after_reply;
 } fw_conn_t;
 
-static int receive_part(int fd, void *buf, size_t len, size_t *off) {
+/* Reads into buf; an fd passed alongside (SCM_RIGHTS) lands in *fd_in, replacing (and closing) any earlier one, and
+ * a message carrying more than one is refused. */
+static int receive_part(int fd, void *buf, size_t len, size_t *off, int *fd_in) {
   while (*off < len && !g_stop_sig) {
-    ssize_t n = recv(fd, (uint8_t *)buf + *off, len - *off, 0);
+    struct iovec iov = {.iov_base = (uint8_t *)buf + *off, .iov_len = len - *off};
+    union {
+      struct cmsghdr align;
+      char bytes[CMSG_SPACE(2 * sizeof(int))];
+    } control;
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                         .msg_controllen = sizeof(control.bytes)};
+    ssize_t n = recvmsg(fd, &msg, 0);
+    if (n >= 0) {
+      int bad = (msg.msg_flags & MSG_CTRUNC) != 0;
+      for (struct cmsghdr *h = CMSG_FIRSTHDR(&msg); h; h = CMSG_NXTHDR(&msg, h)) {
+        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+        size_t nfd = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        int fds[2] = {-1, -1};
+        memcpy(fds, CMSG_DATA(h), (nfd < 2 ? nfd : 2) * sizeof(int));
+        if (nfd == 1 && !bad) {
+          if (*fd_in >= 0) close(*fd_in);
+          *fd_in = fds[0];
+        } else {
+          for (size_t k = 0; k < nfd && k < 2; k++) close(fds[k]);
+          bad = 1;
+        }
+      }
+      if (bad) return -1;
+    }
     if (n > 0) *off += (size_t)n;
     else if (n < 0 && errno == EINTR) continue;
     else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
@@ -135,7 +162,7 @@ static int receive_part(int fd, void *buf, size_t len, size_t *off) {
 }
 
 static int receive_request(fw_conn_t *c) {
-  int rc = receive_part(c->fd, &c->req, sizeof(c->req), &c->header_read);
+  int rc = receive_part(c->fd, &c->req, sizeof(c->req), &c->header_read, &c->recv_fd);
   if (rc <= 0) return rc;
   if (c->req.payload_len == 0) return 1;
   if (c->req.payload_len > (c->monitor ? FW_REPLY_PAYLOAD : FW_RM_MAX_PAYLOAD)) return -1;
@@ -143,7 +170,7 @@ static int receive_request(fw_conn_t *c) {
     c->payload = malloc(c->req.payload_len);
     if (!c->payload) return -1;
   }
-  return receive_part(c->fd, c->payload, c->req.payload_len, &c->payload_read);
+  return receive_part(c->fd, c->payload, c->req.payload_len, &c->payload_read, &c->recv_fd);
 }
 
 static int flush_reply(fw_conn_t *c) {
@@ -305,14 +332,18 @@ static int service_connection(fw_core_t *core, fw_conn_t *c) {
     resp = monitor_request(core, c, resp_buf);
     c->close_after_reply = (c->req.cmd == RM_CMD_BYE);
   } else {
+    c->session.recv_fd = c->recv_fd;
     fw_session_handle_req(&c->session, &c->req, c->payload,
                           &resp, resp_buf, FW_REPLY_PAYLOAD, &c->send_fd);
+    c->session.recv_fd = -1;
     posted = (c->req.cmd == RM_CMD_SUBMIT_KICK && (c->req.flags & FW_RM_FLAG_POSTED));
     c->close_after_reply = c->session.bye_done;
   }
   free(c->payload);
   c->payload = NULL;
   c->header_read = c->payload_read = 0;
+  if (c->recv_fd >= 0) close(c->recv_fd); /* whatever the request did with it, it was only lent */
+  c->recv_fd = -1;
   if (posted) return 0;
   memcpy(c->reply, &resp, sizeof(resp));
   c->reply_size = sizeof(resp) + resp.payload_len;
@@ -321,6 +352,8 @@ static int service_connection(fw_core_t *core, fw_conn_t *c) {
 
 static void disconnect(fw_conn_t *c) {
   close(c->fd);
+  if (c->recv_fd >= 0) close(c->recv_fd);
+  c->recv_fd = -1;
   free(c->payload);
   if (!c->monitor) {
     fw_session_t *s = &c->session;
@@ -353,6 +386,7 @@ static int accept_connection(fw_core_t *core, int listener, fw_conn_t *conns,
   memset(c, 0, sizeof(*c));
   c->fd = fd;
   c->send_fd = -1;
+  c->recv_fd = -1;
   c->monitor = (session_seq == NULL);
   if (c->monitor) return 0;
 

@@ -29,6 +29,7 @@
 #define FW_RM_CAP_POWER_TEXT      (1ull << 4) /* RM_CMD_POWER_GET returns fw_rm_power_get_resp_t */
 #define FW_RM_CAP_MULTI_CLIENT    (1ull << 5) /* concurrent compute sessions are enabled */
 #define FW_RM_CAP_POWER_LIMIT     (1ull << 6) /* RM_CMD_POWER_SET/GET accept the watt-limit selectors */
+#define FW_RM_CAP_SYSMEM_IMPORT   (1ull << 7) /* RM_CMD_SYSMEM_EXPORT / RM_CMD_SYSMEM_IMPORT share host buffers between cards */
 
 /* RM_CMD_VRAM_ALLOC flags */
 #define FW_RM_VRAM_CONTIG   (1ull << 0)
@@ -72,6 +73,14 @@ enum {
   RM_CMD_SYSMEM_ALLOC  = 0x12,
   RM_CMD_SYSMEM_FREE   = 0x13,
   RM_CMD_MEM_INFO      = 0x14,
+  /* Map host memory another card's server allocated (its RM_CMD_SYSMEM_ALLOC fd, sent with SCM_RIGHTS on this
+   * request) into this session's GPU address space. a0 = size, a1 = FW_RM_SYSMEM_UNCACHED or 0. The reply is a
+   * fw_rm_sysmem_alloc_resp_t; no fd comes back. RM_CMD_SYSMEM_FREE releases it. The buffer's bytes are never
+   * touched, so it may be in use on its own card meanwhile. */
+  RM_CMD_SYSMEM_IMPORT = 0x15,
+  /* Send the fd of one of this session's RM_CMD_SYSMEM_ALLOC buffers again (a0 = handle), for an import on another
+   * card. The reply carries the fd with SCM_RIGHTS and r0 = the buffer's size. */
+  RM_CMD_SYSMEM_EXPORT = 0x16,
   RM_CMD_CHANNEL_OPEN  = 0x20,
   RM_CMD_CHANNEL_CLOSE = 0x21,
   RM_CMD_SUBMIT_KICK   = 0x30,

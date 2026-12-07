@@ -39,6 +39,17 @@ tinynv_device_t tinynv_runtime_device(void);
 tinynv_status_t tinynv_init_socket(const char *socket_path);
 int             tinynv_device_count(void);
 tinynv_status_t tinynv_device_get(tinynv_device_t* out, int ordinal);
+// SEVERAL CARDS IN ONE PROCESS. Each card is a slot with its own firmware-server session (one socket per card, as the
+// server's device manifest lists them), its own queues and its own lock, so threads driving different cards do not
+// wait on each other. tinynv_init_socket opens slot 0; tinynv_device_open opens any slot on the socket given (the same
+// socket twice gives two sessions on one card, which is how a two-card program is exercised with one). Opening an open
+// slot returns it again. Streams and events belong to the card they were created on; a module and its kernels belong to
+// none and are uploaded to each card on its first launch there, each card with its own copy of the module's data.
+#define TINYNV_MAX_DEVICES 8
+tinynv_status_t tinynv_device_open(int ordinal, const char *socket_path, tinynv_device_t *out);
+int             tinynv_device_index(tinynv_device_t);
+tinynv_device_t tinynv_stream_device(tinynv_stream_t);
+tinynv_device_t tinynv_event_device(tinynv_event_t);
 // props the cudart shim needs for cudaGetDeviceProperties/DeviceGetAttribute
 typedef struct {
   char name[256]; int cc_major, cc_minor; int sm_count; int warp_size;
@@ -99,6 +110,12 @@ tinynv_status_t tinynv_host_free(tinynv_device_t, void*);
 tinynv_status_t tinynv_host_alloc_mapped(tinynv_device_t, size_t, int uncached, void** host, tinynv_devptr_t* dev,
                                          void** handle);
 tinynv_status_t tinynv_host_free_mapped(tinynv_device_t, void* handle);
+// The same pages mapped into ANOTHER card as well: memory `owner` allocated with tinynv_host_alloc_mapped (its handle),
+// given a GPU address in `other`'s address space (*dev; each card's differs) - what cudaHostAllocPortable promises a
+// multi-card program. *other_handle goes back through tinynv_host_free_mapped(other, ...), before the owner's is freed.
+// On the null device *dev is the host pointer; for owner == other it is the owner's own mapping.
+tinynv_status_t tinynv_host_map_on(tinynv_device_t owner, void *handle, tinynv_device_t other, tinynv_devptr_t *dev,
+                                   void **other_handle);
 
 // streams / events / launch
 tinynv_status_t tinynv_stream_create(tinynv_device_t, tinynv_stream_t* out);
@@ -181,6 +198,9 @@ tinynv_status_t tinynv_mem_info(tinynv_device_t, uint64_t *free_bytes, uint64_t 
 // module does not define, a symbol that is not a data object, and zero-initialised .nv.global data, which the loader
 // does not lay out.
 tinynv_status_t tinynv_get_global(tinynv_module_t, const char *name, tinynv_devptr_t *addr, size_t *size);
+// The same on a named card: each card has its own copy of the module's data (tinynv_get_global answers for the card the
+// module was loaded against, slot 0 unless told otherwise).
+tinynv_status_t tinynv_get_global_on(tinynv_device_t, tinynv_module_t, const char *name, tinynv_devptr_t *addr, size_t *size);
 // The names of the module's data objects (malloc'd array of malloc'd strings; free both). Returns the count, or -1.
 int tinynv_module_globals(tinynv_module_t, char ***names);
 tinynv_status_t tinynv_stream_wait_event(tinynv_stream_t, tinynv_event_t);

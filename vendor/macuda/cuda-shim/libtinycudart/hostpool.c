@@ -21,20 +21,24 @@
 #define MAX_SLABS  96           // hard ceiling on driver mappings this pool will ever hold (the dext allows 128/session)
 
 typedef struct block { size_t off, size; int used; struct block *next; } block_t;
-// raw/base: this process's view; dev: the GPU address of base (mapped slabs only); handle: what frees it
-typedef struct { unsigned char *raw, *base; size_t size; block_t *blocks; uint64_t dev; void *handle; } slab_t;
+// raw/base: this process's view; dev[c]: the GPU address of base on card c (mapped slabs only); handle[c]: what frees
+// that mapping. A mapped slab is allocated on the card current at the time (`home`) and mapped into another card the
+// first time a pointer into it is asked for there (cudaHostAllocPortable's promise: every card can use it).
+typedef struct { unsigned char *raw, *base; size_t size; block_t *blocks; uint64_t dev[TINYNV_MAX_DEVICES];
+                 void *handle[TINYNV_MAX_DEVICES]; unsigned mask; int home; } slab_t;
 // Two pools. The plain one (cudaMallocHost, cudaHostAlloc without cudaHostAllocMapped) behaves as before. The mapped one
 // (cudaHostAllocMapped) is carved from memory the card can address: cudaHostGetDevicePointer answers from it.
 typedef struct { slab_t slabs[MAX_SLABS]; int nslabs; int mapped; } pool_t;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pool_t g_plain = {.mapped = 0}, g_mapd = {.mapped = 1};
-static tinynv_device_t g_dev;
 static size_t g_in_use, g_lifetime_allocs, g_mapped;
+extern int tinycudart_current_device(void);
+extern tinynv_device_t tinycudart_device_on(int ord);
 
 static size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }
 // cudart.c's table of the card's address ranges: a mapped slab's GPU address is one, so a copy aimed at it is a device copy
-extern void tinycudart_devrange_add(uint64_t va, uint64_t size);
+extern void tinycudart_devrange_add_on(uint64_t va, uint64_t size, int dev);
 
 // Uncached on the card unless TINYCUDART_MAPPED_CACHED=1: a flag polled across the bus must not sit in the L2.
 int tinycudart_mapped_uncached(void) {
@@ -50,9 +54,12 @@ static slab_t *new_slab(pool_t *pl, size_t want) {
   size_t size = want > def ? round_up(want, GRAN) : def;
   void *raw = NULL, *handle = NULL;
   tinynv_devptr_t dev = 0;
+  const int home = tinycudart_current_device();
+  tinynv_device_t hd = tinycudart_device_on(home);
+  if (!hd) return NULL;
   for (;;) {
-    tinynv_status_t s = pl->mapped ? tinynv_host_alloc_mapped(g_dev, size, tinycudart_mapped_uncached(), &raw, &dev, &handle)
-                                   : tinynv_host_alloc(g_dev, size + GRAN, &raw);
+    tinynv_status_t s = pl->mapped ? tinynv_host_alloc_mapped(hd, size, tinycudart_mapped_uncached(), &raw, &dev, &handle)
+                                   : tinynv_host_alloc(hd, size + GRAN, &raw);
     if (s == TINYNV_OK) break;
     if (pl->mapped) {
       fprintf(stderr, "[tinycudart] mapped host memory: %zu MB refused by the driver (%s)\n", size >> 20, tinynv_last_error());
@@ -65,12 +72,16 @@ static slab_t *new_slab(pool_t *pl, size_t want) {
   sl->raw = raw;
   sl->base = pl->mapped ? (unsigned char *)raw : (unsigned char *)round_up((uintptr_t)raw, GRAN);   // mapped: page aligned
   sl->size = size;
-  sl->dev = (uint64_t)dev;
-  sl->handle = handle;
+  memset(sl->dev, 0, sizeof sl->dev);
+  memset(sl->handle, 0, sizeof sl->handle);
+  sl->home = home;
+  sl->mask = pl->mapped ? 1u << home : 0;
+  sl->dev[home] = (uint64_t)dev;
+  sl->handle[home] = handle;
   sl->blocks = calloc(1, sizeof(block_t));
   sl->blocks->size = size;
   g_mapped += size;
-  if (pl->mapped) tinycudart_devrange_add(sl->dev, size);
+  if (pl->mapped) tinycudart_devrange_add_on(sl->dev[home], size, home);
   return sl;
 }
 
@@ -88,7 +99,29 @@ static void *carve(slab_t *sl, size_t size) {
   return NULL;
 }
 
-int tinycudart_hostpool_init(tinynv_device_t dev) { g_dev = dev; return 0; }
+int tinycudart_hostpool_init(tinynv_device_t dev) { (void)dev; return 0; }
+
+// The slab mapped into card `ord` too, if it is not yet (caller holds g_lock): the same pages, a GPU address of that
+// card's own. 0 on success.
+static int slab_map_on(slab_t *sl, int ord) {
+  if (sl->mask & (1u << ord)) return 0;
+  tinynv_device_t od = tinycudart_device_on(ord), hd = tinycudart_device_on(sl->home);
+  if (!od || !hd) return -1;
+  tinynv_devptr_t dev = 0;
+  void *handle = NULL;
+  if (tinynv_host_map_on(hd, sl->handle[sl->home], od, &dev, &handle) != TINYNV_OK) {
+    static int told;
+    if (told++ < 4)
+      fprintf(stderr, "[tinycudart] mapped host memory of CUDA%d (%zu MB) could not be mapped into CUDA%d as well: %s\n",
+              sl->home, sl->size >> 20, ord, tinynv_last_error());
+    return -1;
+  }
+  sl->dev[ord] = (uint64_t)dev;
+  sl->handle[ord] = handle;
+  sl->mask |= 1u << ord;
+  tinycudart_devrange_add_on(sl->dev[ord], sl->size, ord);
+  return 0;
+}
 
 static int pool_alloc(pool_t *pl, size_t n, void **out) {
   if (!n) n = 1;
@@ -147,11 +180,12 @@ int tinycudart_host_owns(const void *p) {
 
 // The GPU address of p, when p lies in a mapped slab: 0 on success, -1 if p is not mapped pool memory.
 int tinycudart_hostpool_devptr(const void *p, uint64_t *dev) {
+  const int ord = tinycudart_current_device();
   pthread_mutex_lock(&g_lock);
   pool_t *pl = NULL;
   slab_t *sl = slab_of(p, &pl);
   int rc = -1;
-  if (sl && pl->mapped) { *dev = sl->dev + (uint64_t)((const unsigned char *)p - sl->base); rc = 0; }
+  if (sl && pl->mapped && slab_map_on(sl, ord) == 0) { *dev = sl->dev[ord] + (uint64_t)((const unsigned char *)p - sl->base); rc = 0; }
   pthread_mutex_unlock(&g_lock);
   return rc;
 }
@@ -160,7 +194,9 @@ int tinycudart_hostpool_devptr(const void *p, uint64_t *dev) {
 int tinycudart_hostpool_owns_dev(uint64_t d) {
   pthread_mutex_lock(&g_lock);
   int owns = 0;
-  for (int i = 0; i < g_mapd.nslabs && !owns; i++) owns = d >= g_mapd.slabs[i].dev && d < g_mapd.slabs[i].dev + g_mapd.slabs[i].size;
+  for (int i = 0; i < g_mapd.nslabs && !owns; i++)
+    for (int c = 0; c < TINYNV_MAX_DEVICES && !owns; c++)
+      owns = (g_mapd.slabs[i].mask & (1u << c)) && d >= g_mapd.slabs[i].dev[c] && d < g_mapd.slabs[i].dev[c] + g_mapd.slabs[i].size;
   pthread_mutex_unlock(&g_lock);
   return owns;
 }

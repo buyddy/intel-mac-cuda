@@ -238,7 +238,41 @@ static tinynv_status_t copy(tinynv_stream_t s, void *dst, const void *src, size_
   }
 }
 cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t n, enum cudaMemcpyKind kind, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_memcpy(dst, src, n, (int)kind); tinycudart_capture_offstream("cudaMemcpyAsync on another stream", st(s)); double _t0=tinycudart_now_ns(); cudaError_t _r; { TRACE("memcpyAsync kind=%d %zu bytes stream=%p", (int)kind, n, (void *)s); tinycudart_count_copy((int)kind, n); _r=S(copy(st(s), dst, src, n, kind)); } tinycudart_time_api(0, tinycudart_now_ns()-_t0); return _r; }
-cudaError_t cudaMemcpyPeerAsync(void *dst, int ddev, const void *src, int sdev, size_t n, cudaStream_t s) { if (ddev != sdev || ddev != tinycudart_current_device()) return E(cudaErrorNotSupported); tinycudart_capture_note("cudaMemcpyPeerAsync"); return S(copy(st(s), dst, src, n, cudaMemcpyDeviceToDevice)); } // one device
+// Between two cards, through host memory: the cards cannot address each other (no peer access is offered), so the
+// source card's bytes come down to a bounce buffer and go up to the destination card. The download waits for the work
+// queued on the source card before it (each card runs one in-order queue, whatever the stream), so the copy follows
+// what the caller queued before it on `s`, as CUDA orders it; the upload is queued on the destination card behind its
+// earlier work, and the destination card's later work follows it. The host thread blocks for the download, which is
+// the one difference from CUDA: a source card that is waiting for something this thread has yet to issue waits for
+// ever, so a program must not peer-copy out of a card that is spinning on its peer.
+extern tinynv_device_t tinycudart_device_on(int ord);
+extern tinynv_stream_t tinycudart_default_stream_on(int ord);
+cudaError_t cudaMemcpyPeerAsync(void *dst, int ddev, const void *src, int sdev, size_t n, cudaStream_t s) {
+  tinycudart_capture_note("cudaMemcpyPeerAsync");
+  int count = 0;
+  cudaGetDeviceCount(&count);
+  if (ddev < 0 || sdev < 0 || ddev >= count || sdev >= count) return E(cudaErrorInvalidDevice);
+  if (!n) return E(cudaSuccess);
+  tinynv_stream_t given = st(s);
+  const int on = tinynv_device_index(tinynv_stream_device(given));
+  if (ddev == sdev) {
+    tinynv_stream_t q = on == sdev ? given : tinycudart_default_stream_on(sdev);
+    return q ? S(copy(q, dst, src, n, cudaMemcpyDeviceToDevice)) : E(cudaErrorNoDevice);
+  }
+  tinynv_stream_t sq = on == sdev ? given : tinycudart_default_stream_on(sdev);
+  tinynv_stream_t dq = on == ddev ? given : tinycudart_default_stream_on(ddev);
+  if (!sq || !dq) return E(cudaErrorNoDevice);
+  static _Thread_local unsigned char *bounce; static _Thread_local size_t bounce_n;
+  if (bounce_n < n) {
+    unsigned char *b = realloc(bounce, n);
+    if (!b) return E(cudaErrorMemoryAllocation);
+    bounce = b; bounce_n = n;
+  }
+  TRACE("memcpyPeer CUDA%d -> CUDA%d %zu bytes (through host memory)", sdev, ddev, n);
+  tinynv_status_t r = tinynv_memcpy_dtoh(sq, bounce, (tinynv_devptr_t)src, n);
+  if (r == TINYNV_OK) r = tinynv_memcpy_htod(dq, (tinynv_devptr_t)dst, bounce, n);
+  return S(r);
+}
 // A strided device-to-device copy is ONE kernel launch (libtinycudart/copy2d.cu); anything else - a host side, or the
 // null device, which runs no kernels - is `height` row copies. The row loop was the whole of SD 1.5's host time: one
 // copy-engine batch and one socket round trip per row (docs/SHARED-STATUS.md 2026-09-15). The kernel is loaded once, on
