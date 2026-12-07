@@ -51,13 +51,13 @@ libtinynv) and the firmware server for them:
 
 ggml engines are unaffected: llama.cpp still runs on the same card at the same speed with the current firmware server.
 
-Measured on the internal RTX 3090 at its 300 W limit, Qwen4-35B-A3B, one card:
+Measured on one internal RTX 3090 with its board power limit lowered to **300 W** (the card's default is 350 W), Qwen4-35B-A3B. The engines reach that cap while decoding, so speed is likely lower than on an uncapped card. Host RAM and the rest of the machine also differ from other test systems, so compare these figures only with each other:
 
 | Engine | Decode | Context with every expert in VRAM |
 | --- | --- | --- |
-| llama.cpp (llama-mc), IQ4_NL | 85 tokens/s at 8K, 60 at 110K | not measured |
+| llama.cpp (llama-mc), IQ4_NL | 85 tokens/s at 8K, 60 at 110K | 150K |
 | PolyStrata-mc, IQ4_NL, DFlash2 drafting | 184-189 tokens/s; MTP 157 at 8K, 141 at 110K | 168K with Q8 KV cache |
-| QEmac, INT4, no drafting | 181 tokens/s (195 on Linux, same card) | 308K |
+| QEmac, INT4, no drafting | 181 tokens/s | 308K |
 | QEmac, INT4, DFlash2 drafting | 370 tokens/s on code, 3.4 tokens per step | 215K |
 
 ### What PolyStrata needed
