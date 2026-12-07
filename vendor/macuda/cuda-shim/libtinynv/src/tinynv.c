@@ -83,6 +83,9 @@ struct tinynv_module {
   // caller's copies can read and write - consistent with every other pointer the null device gives out.
   uint8_t *host_image;
   size_t host_len;
+  // A MODULE WITHOUT KERNELS has no image to place its globals in; each global it is asked for gets a buffer of its own.
+  struct { char *name; tinynv_devptr_t va; size_t size; } *orphan;
+  int norphan;
 };
 
 struct tinynv_kernel {
@@ -630,10 +633,55 @@ tinynv_status_t tinynv_module_unload(tinynv_module_t m) {
     else tinynv_exec_unload(&m->dev->gpu.mm, &m->loaded);
 #endif
   }
+  for (int i = 0; i < m->norphan; i++) {
+    if (!m->dev->torn_down) tinynv_free(m->dev, m->orphan[i].va);
+    free(m->orphan[i].name);
+  }
+  free(m->orphan);
   tinynv_cubin_free(&m->cubin);
   free(m->image);
   free(m->host_image);
   free(m);
+  return TINYNV_OK;
+}
+
+// A global of a module with no kernels: no kernel in the module can read it, so all it needs is device memory of its
+// size holding its initial bytes, which cudaMemcpyToSymbol and cudaGetSymbolAddress can then use. One per name.
+int tinynv_module_globals(tinynv_module_t m, char ***names) {
+  if (!m || !names) return -1;
+  return tinynv_cubin_objects(&m->cubin, names);
+}
+
+static tinynv_status_t orphan_global(tinynv_module_t m, const char *name, tinynv_devptr_t *addr, size_t *size) {
+  for (int i = 0; i < m->norphan; i++)
+    if (!strcmp(m->orphan[i].name, name)) { *addr = m->orphan[i].va; *size = m->orphan[i].size; return TINYNV_OK; }
+  const uint8_t *src = NULL;
+  uint64_t sz = 0;
+  if (tinynv_cubin_global_init(&m->cubin, name, &src, &sz)) return TINYNV_ERR_INVALID;
+  void *grown = realloc(m->orphan, (size_t)(m->norphan + 1) * sizeof(*m->orphan));
+  if (!grown) return TINYNV_ERR_OOM;
+  m->orphan = grown;
+  tinynv_devptr_t va = 0;
+  tinynv_status_t s = tinynv_malloc(m->dev, sz ? (size_t)sz : 1, &va);
+  if (s != TINYNV_OK) return s;
+  uint8_t *init = calloc(1, sz ? (size_t)sz : 1);
+  if (!init) { tinynv_free(m->dev, va); return TINYNV_ERR_OOM; }
+  if (src) memcpy(init, src, (size_t)sz);
+  int bad = 0;
+  if (m->dev->has_pci) {   // (tinynv_malloc booted the device)
+    pthread_mutex_lock(&g_lock);
+    bad = tinynv_exec_upload(&m->dev->exec, (uint64_t)va, init, sz ? (size_t)sz : 1);
+    pthread_mutex_unlock(&g_lock);
+  }
+  else memcpy((void *)(uintptr_t)va, init, sz ? (size_t)sz : 1);
+  free(init);
+  if (bad) { tinynv_free(m->dev, va); return TINYNV_ERR_DRIVER; }
+  m->orphan[m->norphan].name = strdup(name);
+  m->orphan[m->norphan].va = va;
+  m->orphan[m->norphan].size = (size_t)sz;
+  m->norphan++;
+  *addr = va;
+  *size = (size_t)sz;
   return TINYNV_OK;
 }
 
@@ -643,8 +691,8 @@ tinynv_status_t tinynv_module_unload(tinynv_module_t m) {
 tinynv_status_t tinynv_get_global(tinynv_module_t m, const char *name, tinynv_devptr_t *addr, size_t *size) {
   if (!m || !name || !addr || !size) return TINYNV_ERR_INVALID;
   uint64_t off = 0, sz = 0;
+  if (!m->cubin.nkernels) return orphan_global(m, name, addr, size);
   if (tinynv_cubin_global(&m->cubin, name, &off, &sz)) return TINYNV_ERR_INVALID;
-  if (!m->cubin.nkernels) return tinynv_fail("module has no kernels to lay its image out by"), TINYNV_ERR_INVALID;
   tinynv_device_t d = m->dev;
   if (d->has_pci) {
     if (booted(d)) return TINYNV_ERR_DRIVER;
@@ -1453,6 +1501,17 @@ tinynv_status_t tinynv_event_create(tinynv_device_t d, tinynv_event_t *out) {
   *out = e;
   return TINYNV_OK;
 }
+static int event_flush(void) {
+  static int on = -1;
+  if (on < 0) { const char *v = getenv("TINYNV_EVENT_FLUSH"); on = v && *v == '1'; }
+  return on;
+}
+// Hand over the chain a lazily recorded event's value is still in, so a wait or a poll for it can be answered. Under
+// g_lock. A value above the timeline is one nothing has asked the engine for yet.
+static int event_due(tinynv_event_t e) {
+  tinynv_exec_t *ex = &e->dev->exec;
+  return e->value > ex->timeline && ex->nchain ? tinynv_exec_flush(ex) : 0;
+}
 tinynv_status_t tinynv_event_record(tinynv_event_t e, tinynv_stream_t s) {
   if (!e || !s) return TINYNV_ERR_INVALID;
   // The value the engine will have released once everything submitted so far is done. On the null device there is no
@@ -1462,9 +1521,21 @@ tinynv_status_t tinynv_event_record(tinynv_event_t e, tinynv_stream_t s) {
   // that has been built but not submitted is already behind that point as far as the caller is concerned - but its
   // timeline value will not be released until something hands it over, so an event recorded without flushing names a
   // value that may never arrive.
+  //
+  // LAZILY, SINCE 2026-12-07: the chain's value without handing the chain over. Each launch reserves its timeline value
+  // as it joins the chain and the chain's tail releases the last one, so ex->reserved is the value a flush here would
+  // have produced - the same number, only not yet on the ring. Flushing cut QEngine's decode chains into ~245 pieces a
+  // token at ~15 us each. The value is handed over by the next flush, whatever causes it, and the two calls below that
+  // wait on or poll an event flush first if it has not been (event_due). A cudaStreamWaitEvent needs neither: the
+  // queue orders it. With no chain pending, nothing changes. TINYNV_EVENT_FLUSH=1 restores the flush here.
   if (s->dev->has_pci && s->dev->booted) {
-    if (WITH_LOCK(tinynv_exec_flush(&s->dev->exec))) return TINYNV_ERR_DRIVER;
-    e->value = s->dev->exec.timeline;
+    tinynv_exec_t *ex = &s->dev->exec;
+    pthread_mutex_lock(&g_lock);
+    int rc = 0;
+    if (ex->sync || event_flush()) { rc = tinynv_exec_flush(ex); e->value = ex->timeline; }
+    else e->value = ex->nchain ? ex->reserved : ex->timeline;
+    pthread_mutex_unlock(&g_lock);
+    if (rc) return TINYNV_ERR_DRIVER;
   } else {
     e->value = s->submitted;
   }
@@ -1472,7 +1543,7 @@ tinynv_status_t tinynv_event_record(tinynv_event_t e, tinynv_stream_t s) {
 }
 tinynv_status_t tinynv_event_sync(tinynv_event_t e) {
   if (!e || !e->dev->has_pci || !e->dev->booted) return TINYNV_OK;
-  return WITH_LOCK(tinynv_exec_wait(&e->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+  return WITH_LOCK(event_due(e) || tinynv_exec_wait(&e->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 // Whether tinynv_event_sync would return at once, without waiting. The answer is tinynv_exec_reached - the predicate the
 // wait itself exits on - so "complete" cannot be said of work the engine has not retired. A caching allocator polls
@@ -1480,7 +1551,7 @@ tinynv_status_t tinynv_event_sync(tinynv_event_t e) {
 tinynv_status_t tinynv_event_query(tinynv_event_t e, int *complete) {
   if (!e || !complete) return TINYNV_ERR_INVALID;
   if (!e->dev->has_pci || !e->dev->booted || !e->value) { *complete = 1; return TINYNV_OK; }
-  int r = WITH_LOCK(tinynv_exec_reached(&e->dev->exec, e->value));
+  int r = WITH_LOCK(event_due(e) ? -1 : tinynv_exec_reached(&e->dev->exec, e->value));
   if (r < 0) return TINYNV_ERR_DRIVER;
   *complete = r;
   return TINYNV_OK;
@@ -1525,13 +1596,35 @@ tinynv_status_t tinynv_mem_info(tinynv_device_t d, uint64_t *free_bytes, uint64_
 // backend, so every graph has cross-backend copies with an event recorded on one side and waited on the other. Refusing
 // here aborts the run before it starts, which is why this is a real wait rather than the error it used to be.
 //
-// One in-order queue, and everything submitted to it is already waited on, so waiting for the event's timeline value is
-// both correct now and still correct if a second queue ever appears - at which point this should become a semaphore
-// acquire in the queue rather than a spin here, and the value it waits on is already the right one.
+// THE QUEUE ALREADY ORDERS IT, SO THE HOST DOES NOT WAIT (2026-12-07). This used to spin here until the engine reached
+// the event's value, on the grounds that the queue was in order and every batch was waited on anyway. Asynchronous
+// submission made that a full drain: the engine ran dry and idled while the host queued what came next. QEngine records
+// and waits about 240 events a decode token across its streams, which held it near 10 ms a token against 5 on Linux.
+//
+// The semaphore acquire this comment once said a second queue would need is now in every batch (exec.c,
+// batch_begin): a compute batch acquires the compute work before it, and a switch between the compute and copy
+// queues acquires the other queue's last value. Every stream is submitted to those two queues in call order. So work
+// submitted after this call already runs after everything submitted before it, including an event's work still in the
+// chain being built (tinynv_event_record no longer hands it over). cudaStreamWaitEvent never blocks the host in CUDA.
+//
+// The host still waits in synchronous mode, for an event of another device or from before a timeline rebase, and
+// under TINYNV_HOST_EVENT_WAIT=1, which restores the old drain for comparison; each hands the event's chain over first.
+static int host_event_wait(void) {
+  static int on = -1;
+  if (on < 0) { const char *v = getenv("TINYNV_HOST_EVENT_WAIT"); on = v && *v == '1'; }
+  return on;
+}
 tinynv_status_t tinynv_stream_wait_event(tinynv_stream_t s, tinynv_event_t e) {
   if (!ON_GPU(s) || !e) return TINYNV_OK;
   NEED_GPU(s);
-  return WITH_LOCK(tinynv_exec_wait(&s->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
+  if (e->dev == s->dev && !host_event_wait()) {
+    pthread_mutex_lock(&g_lock);
+    // reserved, not timeline: a lazily recorded value may still be in the chain being built, ahead of all that follows
+    int ordered = !s->dev->exec.sync && e->value <= s->dev->exec.reserved;
+    pthread_mutex_unlock(&g_lock);
+    if (ordered) return TINYNV_OK;
+  }
+  return WITH_LOCK(event_due(e) || tinynv_exec_wait(&s->dev->exec, e->value, 30.0)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 
 tinynv_status_t tinynv_launch(tinynv_stream_t s, tinynv_kernel_t k, unsigned gx, unsigned gy, unsigned gz,

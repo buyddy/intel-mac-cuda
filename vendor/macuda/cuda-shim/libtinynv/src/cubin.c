@@ -119,8 +119,10 @@ int tinynv_cubin_parse(const void *data, size_t len, tinynv_cubin_t *out) {
   // every .text.<name> holding machine code is a kernel. the type test comes first on purpose: a cubin also carries
   // vendor sections whose names contain "text" (Mercury intermediate code), and they are not kernels.
   for (int i = 0; i < shnum; i++) if (is_kernel_text(&sec[i])) out->nkernels++;
-  if (!out->nkernels) { free(sec); return tinynv_fail("cubin: no kernels"); }
-  out->kernels = calloc(out->nkernels, sizeof(tinynv_kernel_desc_t));
+  // A cubin with no kernels is accepted: a translation unit whose only device code is a __device__ variable (a header
+  // that defines one per unit, as QEngine's watchdog does) still has a symbol the host sets with cudaMemcpyToSymbol.
+  // tinynv_get_global gives such a global a buffer of its own (there is no kernel to lay an image out by).
+  out->kernels = out->nkernels ? calloc(out->nkernels, sizeof(tinynv_kernel_desc_t)) : NULL;
 
   int n = 0;
   for (int i = 0; i < shnum; i++) {

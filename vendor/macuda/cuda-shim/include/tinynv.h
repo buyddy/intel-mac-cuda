@@ -181,6 +181,8 @@ tinynv_status_t tinynv_mem_info(tinynv_device_t, uint64_t *free_bytes, uint64_t 
 // module does not define, a symbol that is not a data object, and zero-initialised .nv.global data, which the loader
 // does not lay out.
 tinynv_status_t tinynv_get_global(tinynv_module_t, const char *name, tinynv_devptr_t *addr, size_t *size);
+// The names of the module's data objects (malloc'd array of malloc'd strings; free both). Returns the count, or -1.
+int tinynv_module_globals(tinynv_module_t, char ***names);
 tinynv_status_t tinynv_stream_wait_event(tinynv_stream_t, tinynv_event_t);
 // the hot path. params is one contiguous blob laid out per tinynv_kernel_info (param_base..). dyn_smem in bytes.
 tinynv_status_t tinynv_launch(tinynv_stream_t, tinynv_kernel_t,

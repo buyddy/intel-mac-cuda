@@ -87,6 +87,8 @@ int tinynv_image_relocate(tinynv_image_t *im, uint64_t image_va);
 // A data object's offset in the loadable image and its size, from the symbol table and the image's own layout.
 // Refuses by name: no such symbol, not an object, or a section the image does not lay out (image.c).
 int tinynv_cubin_global(const tinynv_cubin_t *c, const char *name, uint64_t *image_off, uint64_t *size);
+int tinynv_cubin_objects(const tinynv_cubin_t *c, char ***out);
+int tinynv_cubin_global_init(const tinynv_cubin_t *c, const char *name, const uint8_t **src, uint64_t *size);
 void tinynv_image_free(tinynv_image_t *im);
 
 int tinynv_cubin_parse(const void *data, size_t len, tinynv_cubin_t *out);

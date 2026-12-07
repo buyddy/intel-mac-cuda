@@ -228,8 +228,13 @@ int tinynv_cubin_image(const tinynv_cubin_t *c, const char *kernel, int with_byt
         // "somewhere arbitrary" this comment claims to prevent. test_reloc checked the word BEFORE relocation, where
         // it is zero, and so could not see it. The relocation is now marked, and tinynv_image_relocate writes an
         // absolute zero (plus the addend) for it.
+        //
+        // `cudaGraphSetConditional` IS THE THIRD (QEngine, CUDA 13.0): the device half of a conditional graph node, which
+        // a one-thread kernel calls to steer an IF node during graph replay. Conditional nodes need the real driver's
+        // graph executor, so this driver never builds one, and the kernels that call it run only inside such a capture;
+        // outside a capture the caller takes its host branch. Zero again: such a kernel faults if launched, nothing else.
         const char *name = strtab_name(c, symtab, sy);
-        if (!name || (strcmp(name, "vprintf") && strcmp(name, "__assertfail")))
+        if (!name || (strcmp(name, "vprintf") && strcmp(name, "__assertfail") && strcmp(name, "cudaGraphSetConditional")))
           return tinynv_fail("cubin: relocation against '%s', a symbol this driver cannot resolve",
                              name && *name ? name : "an unnamed undefined symbol");
         out->unresolved++;
@@ -293,6 +298,53 @@ void tinynv_image_free(tinynv_image_t *im) {
 // Refused, each by name: a name no symbol table carries; a symbol that is not an object (a kernel's name, say); and an
 // object in a section that is not part of the loadable block. Zero-initialised `.nv.global` (SHT_NOBITS) IS part of it:
 // place() appends it as zeroes after the PROGBITS sections.
+// A global's initial bytes as the cubin holds them: *src points into the image (PROGBITS), or is NULL for a zero-filled
+// (NOBITS) one. For globals of a module with no kernels, which get a buffer of their own instead of a place in an image.
+int tinynv_cubin_global_init(const tinynv_cubin_t *c, const char *name, const uint8_t **src, uint64_t *size) {
+  if (!c->sections || !name) return tinynv_fail("cubin: no section table, or no name to look for");
+  for (int i = 0; i < c->nsections; i++) {
+    const tinynv_section_t *symtab = &c->sections[i];
+    if (symtab->type != SHT_SYMTAB) continue;
+    for (uint64_t off = 0; off + 24 <= symtab->size; off += 24) {
+      const uint8_t *sy = c->img + symtab->off + off;
+      const char *n = strtab_name(c, symtab, sy);
+      if (!n || strcmp(n, name)) continue;
+      uint16_t shndx = (uint16_t)(sy[6] | (sy[7] << 8));
+      uint64_t value = rd64(sy + 8), sz = rd64(sy + 16);
+      if ((sy[4] & 0xf) != 1 || !shndx || shndx >= (uint16_t)c->nsections)
+        return tinynv_fail("cubin: '%s' is not a data object defined in this module", name);
+      const tinynv_section_t *s = &c->sections[shndx];
+      if ((s->type != SHT_PROGBITS && s->type != SHT_NOBITS) || value + sz > s->size)
+        return tinynv_fail("cubin: '%s' does not lie in a loadable section", name);
+      *src = s->type == SHT_PROGBITS ? c->img + s->off + value : NULL;
+      *size = sz;
+      return 0;
+    }
+  }
+  return tinynv_fail("cubin: no global named '%s' in this module", name);
+}
+
+// The names of the data objects the module defines (STT_OBJECT with a section), malloc'd, for a caller matching a host
+// variable's name against nvcc's spelling of it. Returns how many, or -1.
+int tinynv_cubin_objects(const tinynv_cubin_t *c, char ***out) {
+  *out = NULL;
+  int n = 0, cap = 0;
+  for (int i = 0; c->sections && i < c->nsections; i++) {
+    const tinynv_section_t *symtab = &c->sections[i];
+    if (symtab->type != SHT_SYMTAB) continue;
+    for (uint64_t off = 0; off + 24 <= symtab->size; off += 24) {
+      const uint8_t *sy = c->img + symtab->off + off;
+      uint16_t shndx = (uint16_t)(sy[6] | (sy[7] << 8));
+      const char *nm = strtab_name(c, symtab, sy);
+      if ((sy[4] & 0xf) != 1 || !shndx || !nm || !*nm) continue;
+      if (n == cap) { cap = cap ? cap * 2 : 8; char **g = realloc(*out, (size_t)cap * sizeof(char *)); if (!g) return -1; *out = g; }
+      if (!((*out)[n] = strdup(nm))) return -1;
+      n++;
+    }
+  }
+  return n;
+}
+
 int tinynv_cubin_global(const tinynv_cubin_t *c, const char *name, uint64_t *image_off, uint64_t *size) {
   if (!c->sections || !name) return tinynv_fail("cubin: no section table, or no name to look for");
   for (int i = 0; i < c->nsections; i++) {

@@ -203,7 +203,7 @@ void tinycudart_set_error(int e){ g_lasterr=e; }
 
 // Each fatbin gets its own handle (the ABI treats the returned void** as opaque), so functions register against the
 // module they came from and the module is unloaded exactly once.
-typedef struct { tinynv_module_t mod; int kernels, resolved, renamed, matched; int nnames; char **names, **canon; } fatbin_handle_t;
+typedef struct { tinynv_module_t mod; int kernels, resolved, renamed, matched; int nnames; char **names, **canon; int nobj; char **objs, **objcanon; } fatbin_handle_t;
 static int g_modules, g_kernels_total, g_resolved_total, g_renamed_total, g_matched_total;
 static fatbin_handle_t** g_handles; static int g_nhandles, g_hcap;
 // every driver failure is reported with the driver's own words, since ggml only ever sees "CUDA error"
@@ -285,7 +285,7 @@ void** __cudaRegisterFatBinary(void* fatCubin){
   if (t0 && !g_prof_t0) g_prof_t0=t0;
   if (tinycudart_extract_cubin(fatCubin,&cubin,&len)!=0){ fprintf(stderr,"[tinycudart] no cubin in fatbin\n"); return (void**)h; }
   double t1=prof?tinycudart_now_ns():0;
-  if (tinynv_module_load(tinynv_runtime_device(),cubin,len,&h->mod)!=TINYNV_OK){ fprintf(stderr,"[tinycudart] module_load failed (%zu byte cubin)\n",len); h->mod=NULL; }
+  if (tinynv_module_load(tinynv_runtime_device(),cubin,len,&h->mod)!=TINYNV_OK){ fprintf(stderr,"[tinycudart] module_load failed (%zu byte cubin): %s\n",len,tinynv_last_error()); h->mod=NULL; }
   else { g_modules++; if (!quiet()) fprintf(stderr,"[tinycudart] loaded module: cubin %zu bytes\n", len); }
   double t2=prof?tinycudart_now_ns():0;
   h->nnames=tinycudart_cubin_kernels(cubin,len,&h->names); if (h->nnames<0) h->nnames=0;
@@ -338,7 +338,16 @@ void __cudaRegisterVar(void**h,char*hv,char*dv,const char*n,int ext,size_t s,int
   fatbin_handle_t* fh=(fatbin_handle_t*)h;
   if (!fh || !fh->mod || !hv || !n) return;
   if (g_nvars==g_vcap){ size_t ncap=g_vcap?g_vcap*2:256; var_t* nv=realloc(g_vars,ncap*sizeof(var_t)); if(!nv) return; g_vars=nv; g_vcap=ncap; }
-  g_vars[g_nvars].hostVar=hv; g_vars[g_nvars].mod=fh->mod; g_vars[g_nvars].devName=strdup(n); g_vars[g_nvars].size=s; g_nvars++;
+  // The device name as nvcc spelled it. A variable in an anonymous namespace is the case that needs this: clang registers
+  // _ZN12_GLOBAL__N_1...E while nvcc's cubin holds _ZN<k>_INTERNAL_<hash>_..._GLOBAL__N_...E, the same split canon()
+  // bridges for kernels (QEngine's per-unit watchdog variable, qe_wd_dev). Exact names are taken as they are.
+  if (fh->nobj == 0 && !fh->objs) { int k = tinynv_module_globals(fh->mod, &fh->objs); fh->nobj = k > 0 ? k : -1;
+    if (k > 0) { fh->objcanon = calloc((size_t)k, sizeof(char*)); for (int i = 0; fh->objcanon && i < k; i++) fh->objcanon[i] = canon(fh->objs[i]); } }
+  const char* dev = n;
+  int exact = 0;
+  for (int i = 0; i < fh->nobj; i++) if (!strcmp(fh->objs[i], n)) { exact = 1; break; }
+  if (!exact && fh->objcanon) { char* cn = canon(n); if (cn) { for (int i = 0; i < fh->nobj; i++) if (fh->objcanon[i] && !strcmp(fh->objcanon[i], cn)) { dev = fh->objs[i]; break; } free(cn); } }
+  g_vars[g_nvars].hostVar=hv; g_vars[g_nvars].mod=fh->mod; g_vars[g_nvars].devName=strdup(dev); g_vars[g_nvars].size=s; g_nvars++;
 }
 int tinycudart_lookup_var(const void* hostVar, tinynv_module_t* mod_out, const char** name_out, size_t* size_out){
   for (size_t i=0;i<g_nvars;i++){
