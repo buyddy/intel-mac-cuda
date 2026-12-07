@@ -12,7 +12,8 @@ Run local AI on NVIDIA GeForce RTX GPUs in Intel Macs and Hackintoshes. The driv
 | **Sleep and power management** | The kext keeps the NVIDIA card out of the macOS display-driver path. System sleep and wake worked on the test Hackintosh. The firmware server manages idle clocks, sets the board power limit in watts, and supports `default`, `limit`, and `lock` power modes. |
 | **Firmware in user space** | `tinygpu-fw-server` boots and shuts down the GPU firmware, manages memory and queues, and reclaims resources when a client exits. |
 | **Live card stats** | Query temperature, power, clocks, utilization, and VRAM from the command line in text or JSON. The included SwiftBar script shows temperature and power in the menu bar. |
-| **Multiple GPUs and concurrent jobs** | The server launches one worker per card, with independent CUDA device selection and four compute jobs per card by default. Set `--max-clients` up to eight per card. Four overlapping jobs were verified on the RTX 3090. |
+| **Multiple GPUs and concurrent jobs** | The server launches one worker per card, with independent CUDA device selection and four compute jobs per card by default. Set `--max-clients` up to eight per card. Four overlapping jobs were verified on the RTX 3090. One process can also drive several cards through `cudaSetDevice` and share mapped host memory between them; see [Several CUDA devices in one process](#several-cuda-devices-in-one-process). |
+| **More than ggml engines** | Besides llama.cpp, whisper.cpp and stable-diffusion.cpp, the shim now runs two engines with their own CUDA code: PolyStrata and QEngine. See [Changes for PolyStrata and QEngine](#changes-for-polystrata-and-qengine). |
 | **CUDA and Metal together** | A compatible llama.cpp engine can split one LLM across NVIDIA CUDA and AMD Metal devices in the same process. Verified with an RTX 3090 and Radeon RX Vega 64. |
 
 The driver matches supported **GeForce RTX 30, 40, and 50 series** PCI IDs. The worker design allows mixed generations in one machine, with each application process using an engine built for its selected GPU. Simultaneous operation on multiple NVIDIA cards and mixed RTX generations still needs verification.
@@ -37,9 +38,108 @@ llama-mc v1.1.1 is built from the fork's `codex/llama-mc` branch, based on llama
 
 On the internal **RTX 3090**, Qwen3.5-9B Q4_K_M reached about **3,680–3,720 tokens/s** in prompt processing (`pp512`) and **110–113 tokens/s** in generation (`tg128`) on macOS. These are single-card results. A matched Linux benchmark with the same card, model, and settings is still needed to quantify parity.
 
+## Changes for PolyStrata and QEngine
+
+The original macuda targets ggml engines: llama.cpp, whisper.cpp and stable-diffusion.cpp. Two engines with their own
+CUDA kernels use parts of the CUDA runtime that ggml never touches, so this fork extends the shim (libtinycudart and
+libtinynv) and the firmware server for them:
+
+- **[PolyStrata](https://github.com/simplexai-labs/PolyStrata)** runs Qwen4-35B-A3B and Inkling 2 Mini with MTP and
+  DFlash2 speculative decoding. Its macOS port is PolyStrata-mc.
+- **[QEngine](https://github.com/bpx03/QEngine)** runs Qwen4-35B-A3B in INT4 with CUDA graphs, mapped host memory and
+  DFlash2 drafting. Its macOS port is QEmac.
+
+ggml engines are unaffected: llama.cpp still runs on the same card at the same speed with the current firmware server.
+
+Measured on the internal RTX 3090 at its 300 W limit, Qwen4-35B-A3B, one card:
+
+| Engine | Decode | Context with every expert in VRAM |
+| --- | --- | --- |
+| llama.cpp (llama-mc), IQ4_NL | 85 tokens/s at 8K, 60 at 110K | not measured |
+| PolyStrata-mc, IQ4_NL, DFlash2 drafting | 184-189 tokens/s; MTP 157 at 8K, 141 at 110K | 168K with Q8 KV cache |
+| QEmac, INT4, no drafting | 181 tokens/s (195 on Linux, same card) | 308K |
+| QEmac, INT4, DFlash2 drafting | 370 tokens/s on code, 3.4 tokens per step | 215K |
+
+### What PolyStrata needed
+
+- **Device and host pointers told apart.** `cudaMalloc` ranges are tracked, so copies and `cudaMemcpyDefault` know which
+  side is which. Before, any pointer outside the pinned pool was taken for device memory, and a copy aimed at pageable
+  host memory faulted the card's MMU.
+- **Bad copies refused instead of faulting.** A copy or memset whose device side is host memory, or runs past the end
+  of its allocation, is refused with the caller's stack. `TINYCUDART_CHECK_PTRS=1` also reports kernel arguments that
+  point into host memory.
+- **More of the runtime API.** `__cudaRegisterVar` records device variables. `cudaLaunchKernel`, `cudaStreamQuery`
+  and `cudaEventQuery` are real functions. `cublasSetStream` and `cublasGetStream` accept the default stream handles.
+- **Live free memory.** `cudaMemGetInfo` asks the firmware server each time instead of reporting the figure read at
+  start-up, so an engine sizing its expert cache sees what is really left.
+
+### What QEngine needed
+
+- **Mapped host memory.** `cudaHostAlloc(cudaHostAllocMapped)` returns memory the card addresses directly: pages the
+  firmware server pins, maps into the job's GPU address space and shares with the process. `cudaHostGetDevicePointer`
+  returns their GPU address. `cudaHostRegister(cudaHostRegisterMapped)` maps an existing range the same way, and the
+  caller's pointer keeps working. The GPU address differs from the host one, so
+  `cudaDevAttrCanUseHostPointerForRegisteredMem` reports 0. QEngine keeps its 970 MiB embedding table, its
+  128 MB exchange buffer and its drafter's row requests in such memory.
+- **A larger pinned-memory quota.** Firmware server 1.4.1 adds `--client-dma-mib`, the pinned host memory one job
+  may hold (default 1024 MiB, was a fixed 512 MiB). QEmac's standard setup uses 2560.
+  [Startup options](docs/kext-install.md#set-startup-options)
+- **Modules ggml never builds.** A cubin with no kernels loads, and its globals become device buffers initialised from
+  the image. A `__device__` variable in an anonymous namespace is found by its demangled name, because clang and nvcc
+  spell the namespace differently. References to `cudaGraphSetConditional` resolve to 0, as `vprintf` does: only
+  kernels inside conditional graph nodes call it, and the shim builds none.
+- **Events that do not stall the card.** `cudaStreamWaitEvent` no longer waits on the host, because every batch already
+  orders itself after the work before it. `cudaEventRecord` no longer submits the pending work at once. Together these
+  took QEngine's decode step from 9.8 to 6.4 ms.
+- **CUDA graphs that span streams.** A stream that waits on an event recorded inside a capture joins the capture, as
+  in CUDA. QEngine's decode graph, 581 launches across two streams, captures as one graph.
+- **Resident replay with copies inside.** With `TINYNV_GRAPH_RESIDENT=1` a replayed graph stays on the card as one
+  chain. Copies may now come after the last launch, and zero-fills and device-to-device copies between launches run
+  inside the chain as copy kernels. QEngine's decode replays this way: 5.5 ms a token, with tokens identical to
+  running without graphs. A fix keeps outgrown zero-fill buffers allocated, because recorded graphs still read from
+  them.
+
+### Several CUDA devices in one process
+
+QEngine splits a model across cards by tensor parallelism. It runs as one process that switches cards with
+`cudaSetDevice` and exchanges data through host memory both cards map. llama-mc runs a separate copy of the CUDA
+backend for each card instead, and does not need this.
+
+- **One context per device.** Each device gets its own context and default stream, and its own lock, boot state and
+  module uploads in libtinynv. The current device is tracked per thread, as in CUDA.
+- **Work across cards.** A stream can wait on an event from another card. `cudaMemcpyPeer` copies between cards
+  through host memory. `cudaFree` and pointer queries find the card that owns an address. Up to eight graph captures
+  can run at once.
+- **Host memory shared between cards.** Mapped host memory one card allocated gets a GPU address on the other card
+  too. The firmware server hands the buffer's file descriptor out again (`RM_CMD_SYSMEM_EXPORT`), and the other card's
+  server pins the same pages and maps them into its job (`RM_CMD_SYSMEM_IMPORT`). The kext writes its page list over
+  the start of whatever it pins, so the server pins a scratch area in front of the buffer together with it and never
+  touches the buffer's contents. The kext cannot unpin, so an imported buffer stays pinned until the server restarts;
+  importing the same buffer again reuses its slot.
+
+Status: tested with two jobs on one RTX 3090 standing in for two cards. Kernels on each device, peer copies,
+cross-device events, concurrent captures, and both devices reading and writing the same host memory all pass. Two
+physical cards and QEngine's tensor parallelism are not tested yet. Sharing host memory between cards needs
+firmware server 1.4.2 or later (driver kit 0.2.2). With an older server, single-card use is unchanged, and the shared
+mapping fails with a message saying the server needs updating.
+
+### New switches
+
+| Variable | Effect |
+| --- | --- |
+| `TINYCUDART_CHECK_PTRS=1` | Report kernel arguments that point into host memory |
+| `TINYCUDART_HOST_MAP_ALL=1` | Map every pinned allocation into the card, not only those asking for it |
+| `TINYCUDART_HOST_REGISTER=0` | Refuse `cudaHostRegister`, as the original shim did |
+| `TINYCUDART_MAPPED_CACHED=1` | Let the card cache mapped host memory in L2. The default is uncached, for flags polled across the bus |
+| `TINYNV_HOST_EVENT_WAIT=1` | Make `cudaStreamWaitEvent` wait on the host again |
+| `TINYNV_EVENT_FLUSH=1` | Make `cudaEventRecord` submit the pending work at once again |
+| `TINYCUDART_GRAPH_NODES=1` | List the non-launch nodes of each captured graph |
+| `TINYCUDART_DEVICES=sock,sock` | List the CUDA devices by firmware-server socket. One card may appear twice, as two jobs |
+| `TINYCUDART_DEVICE_MIB=N` | Cap the memory each device reports |
+
 ## Install
 
-1. Download and extract `intel-mac-cuda-driver-v0.2.1.zip`. Open its `README.md` and install `TinyGPUCompat.kext` for your boot method, then reboot. OpenCore requires Intel VT-d enabled and the documented IOMMU and GPU BAR settings. Clover and native Intel Mac installation are untested. Test native installation at your own risk. [Kext setup for each boot method](docs/kext-install.md#step-1-install-the-kext-for-your-system)
+1. Download and extract `intel-mac-cuda-driver-v0.2.2.zip`. Open its `README.md` and install `TinyGPUCompat.kext` for your boot method, then reboot. OpenCore requires Intel VT-d enabled and the documented IOMMU and GPU BAR settings. Clover and native Intel Mac installation are untested. Test native installation at your own risk. [Kext setup for each boot method](docs/kext-install.md#step-1-install-the-kext-for-your-system)
 2. From the extracted folder, run `sh ./install.sh` as your login user. It checks that the kext is attached, reuses verified firmware from installed files or caches, fetches missing files, and registers the firmware service with launchd.
 3. Enter `macuda/` and follow `BUILD.md` to build llama.cpp or whisper.cpp for your card. [Build instructions](docs/build-llama-cpp.md)
 
@@ -96,7 +196,7 @@ From the source checkout on Intel macOS with Apple Command Line Tools:
 sh tools/package_driver.sh
 ```
 
-The output is `dist/intel-mac-cuda-driver-v0.2.1.zip`. The packager reads the release number from [`VERSION`](VERSION) and includes the driver binaries, install scripts, SwiftBar monitor, and downstream build sources.
+The output is `dist/intel-mac-cuda-driver-v0.2.2.zip`. The packager reads the release number from [`VERSION`](VERSION) and includes the driver binaries, install scripts, SwiftBar monitor, and downstream build sources.
 
 ## Credits and licenses
 
