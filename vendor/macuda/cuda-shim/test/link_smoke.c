@@ -29,10 +29,44 @@ int main(void) {
   tinycudart_hostpool_stats(&st); CHECK(st.slabs == 2, "dedicated: slabs=%zu", st.slabs);
   cudaFreeHost(huge); CHECK(cudaMallocHost(&huge, 100 << 20) == cudaSuccess, "100 MB again");
   tinycudart_hostpool_stats(&st); CHECK(st.slabs == 2, "dedicated reused: slabs=%zu", st.slabs); cudaFreeHost(huge);
-  // 4. the unsupported host APIs fail the way ggml expects (error, then cudaGetLastError clears it)
-  char buf[4096]; CHECK(cudaHostRegister(buf, sizeof buf, cudaHostRegisterPortable) == cudaErrorNotSupported, "HostRegister");
-  CHECK(cudaGetLastError() == cudaErrorNotSupported && cudaGetLastError() == cudaSuccess, "last error clears");
-  CHECK(cudaHostUnregister(buf) == cudaSuccess, "HostUnregister"); CHECK(cudaFreeHost(NULL) == cudaSuccess, "free NULL");
+  // 4. mapped host memory. On the null device the "GPU address" is a host address, which lets this check what matters on
+  // the card too: the device pointer of a registered range sees the caller's writes, and the caller's bytes survive both ways.
+  { int a = -1; CHECK(cudaDeviceGetAttribute(&a, cudaDevAttrCanUseHostPointerForRegisteredMem, 0) == cudaSuccess && a == 0,
+                      "registered memory has its own device address (attr %d)", a); }
+  void *mp = NULL, *md = NULL, *md2 = NULL, *plain = NULL;
+  CHECK(cudaHostAlloc(&mp, 3000, cudaHostAllocMapped) == cudaSuccess && mp, "HostAlloc mapped");
+  CHECK(cudaHostGetDevicePointer(&md, mp, 0) == cudaSuccess && md, "devptr of mapped");
+  CHECK(cudaHostGetDevicePointer(&md2, (char *)mp + 100, 0) == cudaSuccess && (char *)md2 == (char *)md + 100, "devptr inside mapped");
+  CHECK(cudaMallocHost(&plain, 4096) == cudaSuccess, "plain pinned");
+  CHECK(cudaHostGetDevicePointer(&md2, plain, 0) == cudaErrorInvalidValue && cudaGetLastError() == cudaErrorInvalidValue &&
+        cudaGetLastError() == cudaSuccess, "plain pinned memory has no device pointer, and the error clears");
+  CHECK(cudaFreeHost(mp) == cudaSuccess && cudaFreeHost(plain) == cudaSuccess, "free mapped and plain");
+  {
+    const size_t RN = 3 * 4096 + 100;
+    char *rb = malloc(RN + 8192), *r = rb + 1000;   // not page aligned on either end: neighbours ride along
+    for (size_t i = 0; i < RN; i++) r[i] = (char)(i * 7);
+    rb[10] = 42;                                     // a neighbour's byte, before the range
+    CHECK(cudaHostRegister(r, RN, cudaHostRegisterMapped) == cudaSuccess, "HostRegister");
+    int same = 1; for (size_t i = 0; i < RN; i++) same &= r[i] == (char)(i * 7);
+    CHECK(same && rb[10] == 42, "contents survive registration");
+    char *rd = NULL; CHECK(cudaHostGetDevicePointer((void **)&rd, r, 0) == cudaSuccess && rd, "devptr of registered");
+    r[5] = 99; CHECK(rd && rd[5] == 99, "a write through the caller's pointer shows at the device pointer");
+    if (rd) { rd[7] = 77; CHECK(r[7] == 77, "and the other way round"); }
+    char *rd2 = NULL; CHECK(cudaHostGetDevicePointer((void **)&rd2, r + 4000, 0) == cudaSuccess && rd2 == rd + 4000, "devptr inside registered");
+    CHECK(cudaHostRegister(r + 10, 100, 0) == cudaErrorHostMemoryAlreadyRegistered, "overlap refused"); (void)cudaGetLastError();
+    CHECK(cudaHostUnregister(r) == cudaSuccess, "HostUnregister");
+    same = 1; for (size_t i = 0; i < RN; i++) same &= r[i] == (i == 5 ? 99 : i == 7 ? 77 : (char)(i * 7));
+    CHECK(same && rb[10] == 42, "contents survive unregistering");
+    CHECK(cudaHostGetDevicePointer((void **)&rd, r, 0) == cudaErrorInvalidValue, "no devptr after unregistering"); (void)cudaGetLastError();
+    CHECK(cudaHostUnregister(r) == cudaErrorHostMemoryNotRegistered, "second unregister refused"); (void)cudaGetLastError();
+    // without cudaHostRegisterMapped: accepted for copies, nothing pinned, so no device pointer
+    CHECK(cudaHostRegister(r, RN, cudaHostRegisterPortable) == cudaSuccess, "HostRegister without Mapped");
+    CHECK(cudaHostGetDevicePointer((void **)&rd, r, 0) == cudaErrorInvalidValue, "no devptr for a copy-only registration"); (void)cudaGetLastError();
+    r[1] = 11; CHECK(r[1] == 11 && r[5] == 99, "memory untouched by a copy-only registration");
+    CHECK(cudaHostUnregister(r) == cudaSuccess, "copy-only unregister");
+    free(rb);
+  }
+  CHECK(cudaFreeHost(NULL) == cudaSuccess, "free NULL");
   // 5. cuBLAS links, finds its kernel in the embedded cubin, and launches on the null device
   cublasHandle_t h = NULL; CHECK(cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && h, "cublasCreate");
   // A 48x48x48 GEMM: the kernel's 16x16 blocks give a 3x3 grid, so this launch is MULTI-block on purpose. On Blackwell a kernel

@@ -1143,6 +1143,47 @@ tinynv_status_t tinynv_host_free(tinynv_device_t d, void *p) {
   return TINYNV_OK;
 }
 
+tinynv_status_t tinynv_host_alloc_mapped(tinynv_device_t d, size_t n, int uncached, void **host, tinynv_devptr_t *dev,
+                                         void **handle) {
+  announce(d);
+  if (!host || !dev || !handle) return TINYNV_ERR_INVALID;
+  *host = NULL; *dev = 0; *handle = NULL;
+  if (!d->has_pci) {   // the null device: host memory is all there is, and the "GPU address" is the same pointer
+    void *p = NULL;
+    if (posix_memalign(&p, 4096, n ? n : 1)) return TINYNV_ERR_OOM;
+    memset(p, 0, n ? n : 1);
+    *host = p; *dev = (tinynv_devptr_t)(uintptr_t)p; *handle = p;
+    return TINYNV_OK;
+  }
+  if (booted(d)) return TINYNV_ERR_DRIVER;
+  if (!d->rm) return tinynv_fail("host_alloc_mapped: needs the firmware server (TINYNV_FW_SERVER=1)"), TINYNV_ERR_INVALID;
+  tinynv_vmap_t *m = calloc(1, sizeof(*m));
+  if (!m) return TINYNV_ERR_OOM;
+  pthread_mutex_lock(&g_lock);
+  int rc = tinynv_rm_sysmem_alloc(d->rm, n ? n : 1, uncached, 1, 1, m);
+  pthread_mutex_unlock(&g_lock);
+  if (rc || !m->dma.va || !m->va) {
+    if (!rc) tinynv_rm_free_buffer(d->rm, m);
+    free(m);
+    return TINYNV_ERR_OOM;
+  }
+  *host = m->dma.va; *dev = (tinynv_devptr_t)m->va; *handle = m;
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_host_free_mapped(tinynv_device_t d, void *handle) {
+  if (!handle) return TINYNV_OK;
+  if (!d->has_pci) { free(handle); return TINYNV_OK; }
+  tinynv_vmap_t *m = handle;
+  pthread_mutex_lock(&g_lock);
+  // a kernel still reading or writing these pages must finish before they go back (cudaFreeHost synchronises too)
+  if (d->booted && !d->torn_down && tinynv_exec_idle(&d->exec)) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_DRIVER; }
+  tinynv_rm_free_buffer(d->torn_down ? NULL : d->rm, m);
+  pthread_mutex_unlock(&g_lock);
+  free(m);
+  return TINYNV_OK;
+}
+
 // *** streams, events, launch
 
 tinynv_status_t tinynv_stream_create(tinynv_device_t d, tinynv_stream_t *out) {

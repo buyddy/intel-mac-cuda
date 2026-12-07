@@ -46,3 +46,5 @@ tinynv_status_t tinynv_launch(tinynv_stream_t s,tinynv_kernel_t k,unsigned gx,un
   return TINYNV_OK;
 }
 const char* tinynv_status_str(tinynv_status_t s){ return s==TINYNV_OK?"ok":"err"; }
+tinynv_status_t tinynv_host_alloc_mapped(tinynv_device_t d,size_t n,int u,void** h,tinynv_devptr_t* dv,void** hd){ (void)d;(void)u; *h=calloc(1,n?n:1); *dv=(tinynv_devptr_t)(uintptr_t)*h; *hd=*h; return *h?TINYNV_OK:TINYNV_ERR_OOM; }
+tinynv_status_t tinynv_host_free_mapped(tinynv_device_t d,void* hd){ (void)d; free(hd); return TINYNV_OK; }

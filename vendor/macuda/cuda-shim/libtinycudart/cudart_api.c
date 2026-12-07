@@ -350,8 +350,9 @@ cudaError_t cudaDeviceGetAttribute(int *v, enum cudaDeviceAttr a, int dev) {
     case cudaDevAttrL2CacheSize: *v = 100663296; break;                                             // 96 MB
     case cudaDevAttrUnifiedAddressing: case cudaDevAttrCanMapHostMemory: case cudaDevAttrConcurrentKernels:
     case cudaDevAttrGpuOverlap: case cudaDevAttrStreamPrioritiesSupported: case cudaDevAttrGlobalL1CacheSupported:
-    case cudaDevAttrLocalL1CacheSupported: case cudaDevAttrComputePreemptionSupported:
-    case cudaDevAttrCanUseHostPointerForRegisteredMem: *v = 1; break;
+    case cudaDevAttrLocalL1CacheSupported: case cudaDevAttrComputePreemptionSupported: *v = 1; break;
+    // registered and mapped host memory has its own GPU address here (cudaHostGetDevicePointer), not the host one
+    case cudaDevAttrCanUseHostPointerForRegisteredMem: *v = 0; break;
     case cudaDevAttrAsyncEngineCount: *v = 1; break;                                                // one copy engine exposed
     case cudaDevAttrSingleToDoublePrecisionPerfRatio: *v = 64; break;
     case cudaDevAttrPciBusId: *v = 1; break;

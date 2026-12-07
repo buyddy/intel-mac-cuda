@@ -11,10 +11,13 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <sys/un.h>
+#include <sys/mman.h>
 #include "tinynv.h"
 #include "hostpool.h"
 typedef int cudaError_t;
-enum { cudaSuccess=0, cudaErrorInvalidValue=1, cudaErrorMemoryAllocation=2, cudaErrorNoDevice=100, cudaErrorInvalidDevice=101, cudaErrorInvalidDeviceFunction=98, cudaErrorNotSupported=801, cudaErrorUnknown=999 };
+enum { cudaSuccess=0, cudaErrorInvalidValue=1, cudaErrorMemoryAllocation=2, cudaErrorNoDevice=100, cudaErrorInvalidDevice=101, cudaErrorInvalidDeviceFunction=98, cudaErrorNotSupported=801, cudaErrorUnknown=999,
+       cudaErrorHostMemoryAlreadyRegistered=712, cudaErrorHostMemoryNotRegistered=713 };
+enum { cudaHostAllocMapped=0x02, cudaHostRegisterMapped=0x02 };   // driver_types.h
 enum { cudaMemcpyHostToHost=0, cudaMemcpyHostToDevice=1, cudaMemcpyDeviceToHost=2, cudaMemcpyDeviceToDevice=3, cudaMemcpyDefault=4 };
 typedef struct { unsigned x,y,z; } dim3;
 typedef void* cudaStream_t;
@@ -545,10 +548,147 @@ cudaError_t cudaGetDeviceCount(int *n){
 }
 
 // --- pinned host memory: served from the pool (hostpool.c) so driver mappings stay bounded; see hostpool.c for why ---
-cudaError_t cudaMallocHost(void** p, size_t n){ ensure_init(); if(!g_dev) return g_lasterr=cudaErrorNoDevice; if(!p) return g_lasterr=cudaErrorInvalidValue;
-  return g_lasterr=(tinycudart_host_alloc(n,p)==0?cudaSuccess:cudaErrorMemoryAllocation); }   // ggml falls back to a CPU buffer on failure
-cudaError_t cudaHostAlloc(void** p, size_t n, unsigned flags){ (void)flags; return cudaMallocHost(p,n); } // Mapped is accepted; GetDevicePointer says no
+// cudaHostAllocMapped (or TINYCUDART_HOST_MAP_ALL=1 for every pinned allocation) comes from memory the card addresses:
+// the firmware server's DMA pages, shared with this process and mapped into the card's address space. The GPU address
+// differs from the host one (no unified addressing of host memory here, as under Windows WDDM), so callers must ask
+// cudaHostGetDevicePointer, and cudaDevAttrCanUseHostPointerForRegisteredMem answers 0 to say so.
+static int host_map_all(void) {
+  static int v = -1;
+  if (v < 0) { const char *e = getenv("TINYCUDART_HOST_MAP_ALL"); v = e && *e == '1'; }
+  return v;
+}
+static int host_register_on(void) {   // TINYCUDART_HOST_REGISTER=0: cudaHostRegister refuses as it used to
+  static int v = -1;
+  if (v < 0) { const char *e = getenv("TINYCUDART_HOST_REGISTER"); v = !(e && *e == '0'); }
+  return v;
+}
+void tinycudart_devrange_add(uint64_t va, uint64_t size) { devrange_add(va, size); }
+void tinycudart_devrange_del(uint64_t va) { devrange_del(va); }
+static cudaError_t host_alloc_kind(void **p, size_t n, int mapped) {
+  ensure_init(); if(!g_dev) return g_lasterr=cudaErrorNoDevice; if(!p) return g_lasterr=cudaErrorInvalidValue;
+  int rc = mapped ? tinycudart_host_alloc_mapped(n,p) : tinycudart_host_alloc(n,p);
+  if (tinycudart_trace()) fprintf(stderr,"[trace] host alloc %zu%s -> %p\n", n, mapped ? " mapped" : "", *p);
+  return g_lasterr=(rc==0?cudaSuccess:cudaErrorMemoryAllocation);   // ggml falls back to a CPU buffer on failure
+}
+cudaError_t cudaMallocHost(void** p, size_t n){ return host_alloc_kind(p, n, host_map_all()); }
+cudaError_t cudaHostAlloc(void** p, size_t n, unsigned flags){ return host_alloc_kind(p, n, (flags & cudaHostAllocMapped) || host_map_all()); }
 cudaError_t cudaFreeHost(void* p){ ensure_init(); return g_lasterr=(tinycudart_host_free(p)==0?cudaSuccess:cudaErrorInvalidValue); }
-cudaError_t cudaHostRegister(void* p, size_t n, unsigned flags){ (void)p;(void)n;(void)flags; return g_lasterr=cudaErrorNotSupported; } // ggml falls back to unpinned
-cudaError_t cudaHostUnregister(void* p){ (void)p; return cudaSuccess; }
-cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned flags){ (void)d;(void)h;(void)flags; return g_lasterr=cudaErrorNotSupported; }
+
+// cudaHostRegister: the range's pages are replaced in place by pages the card can address. The card cannot be given
+// this process's own pages (the kext pins memory for the firmware server's task, not ours), so the bytes are copied into
+// a block of mapped memory and that block is mapped over the caller's range (mach_vm_remap, shared): the caller's pointer
+// keeps working, its reads and writes land in the pages the card sees. Whole 4 KB pages: a range that does not start or
+// end on one takes its neighbours' bytes along, which is harmless while nothing else registers them (an overlapping
+// registration is refused, as CUDA refuses one). cudaHostUnregister puts ordinary private pages back, with the contents.
+typedef struct { unsigned char *base; size_t len; const void *user; size_t n; uint64_t dev; void *handle; void *alias; int mapped; } hostreg_t;
+static hostreg_t *g_reg; static size_t g_nreg, g_reg_cap;
+static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static int range_readable(mach_vm_address_t a, mach_vm_address_t end) {
+  while (a < end) {
+    mach_vm_address_t r = a; mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &r, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    if (kr != KERN_SUCCESS || r > a || !(info.protection & VM_PROT_READ)) return 0;
+    a = r + sz;
+  }
+  return 1;
+}
+int tinycudart_hostreg_devptr(const void *p, uint64_t *dev) {
+  const unsigned char *c = p;
+  int rc = -1;
+  pthread_mutex_lock(&g_reg_lock);
+  for (size_t i = 0; i < g_nreg; i++)
+    if (g_reg[i].mapped && c >= g_reg[i].base && c < g_reg[i].base + g_reg[i].len) { *dev = g_reg[i].dev + (uint64_t)(c - g_reg[i].base); rc = 0; break; }
+  pthread_mutex_unlock(&g_reg_lock);
+  return rc;
+}
+int tinycudart_host_devptr(const void *p, uint64_t *dev) {   // either kind of mapped host memory
+  return tinycudart_hostpool_devptr(p, dev) == 0 || tinycudart_hostreg_devptr(p, dev) == 0 ? 0 : -1;
+}
+// Without cudaHostRegisterMapped (and without TINYCUDART_HOST_MAP_ALL=1) a registration only promises faster copies, and
+// copies here are staged whatever the memory: it is recorded and succeeds without pinning anything. That keeps a large
+// copy-only pool (QEngine's prefix archive, many GB) from taking the firmware server's per-job pinned-memory quota.
+cudaError_t cudaHostRegister(void* p, size_t n, unsigned flags){
+  const int want_map = (flags & cudaHostRegisterMapped) || host_map_all();
+  ensure_init(); if(!g_dev) return g_lasterr=cudaErrorNoDevice;
+  if (!host_register_on()) return g_lasterr=cudaErrorNotSupported;   // ggml falls back to unpinned
+  if (!p || !n) return g_lasterr=cudaErrorInvalidValue;
+  const uintptr_t pg = 4096, b = (uintptr_t)p & ~(pg - 1), e = ((uintptr_t)p + n + pg - 1) & ~(pg - 1);
+  unsigned char *base = (unsigned char *)b; const size_t len = e - b;
+  pthread_mutex_lock(&g_reg_lock);
+  for (size_t i = 0; i < g_nreg; i++)
+    if (base < g_reg[i].base + g_reg[i].len && g_reg[i].base < base + len) { pthread_mutex_unlock(&g_reg_lock); return g_lasterr=cudaErrorHostMemoryAlreadyRegistered; }
+  if (!range_readable(b, e)) { pthread_mutex_unlock(&g_reg_lock); return g_lasterr=cudaErrorInvalidValue; }
+  if (g_nreg == g_reg_cap) {
+    size_t c = g_reg_cap ? g_reg_cap * 2 : 64;
+    hostreg_t *nr = realloc(g_reg, c * sizeof(*nr));
+    if (!nr) { pthread_mutex_unlock(&g_reg_lock); return g_lasterr=cudaErrorMemoryAllocation; }
+    g_reg = nr; g_reg_cap = c;
+  }
+  if (!want_map) {
+    g_reg[g_nreg++] = (hostreg_t){base, len, p, n, 0, NULL, NULL, 0};
+    pthread_mutex_unlock(&g_reg_lock);
+    if (tinycudart_trace()) fprintf(stderr,"[trace] host register %p+%zu (copies only, not mapped)\n", p, n);
+    return g_lasterr=cudaSuccess;
+  }
+  void *h = NULL, *handle = NULL; tinynv_devptr_t dev = 0;
+  if (tinynv_host_alloc_mapped(g_dev, len, tinycudart_mapped_uncached(), &h, &dev, &handle) != TINYNV_OK) {
+    pthread_mutex_unlock(&g_reg_lock);
+    fprintf(stderr, "[tinycudart] cudaHostRegister of %.2f GB: the driver has no mapped memory for it (%s)\n", len / 1e9, tinynv_last_error());
+    return g_lasterr=cudaErrorMemoryAllocation;
+  }
+  memcpy(h, base, len);
+  mach_vm_address_t tgt = (mach_vm_address_t)b; vm_prot_t cur = 0, max = 0;
+  kern_return_t kr = mach_vm_remap(mach_task_self(), &tgt, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                                   (mach_vm_address_t)(uintptr_t)h, FALSE, &cur, &max, VM_INHERIT_SHARE);
+  if (kr != KERN_SUCCESS || tgt != (mach_vm_address_t)b) {
+    pthread_mutex_unlock(&g_reg_lock);
+    fprintf(stderr, "[tinycudart] cudaHostRegister: remapping %zu bytes at %p failed (kr=%d)\n", len, (void *)base, kr);
+    tinynv_host_free_mapped(g_dev, handle);
+    return g_lasterr=cudaErrorInvalidValue;
+  }
+  g_reg[g_nreg++] = (hostreg_t){base, len, p, n, (uint64_t)dev, handle, h, 1};
+  pthread_mutex_unlock(&g_reg_lock);
+  devrange_add((uint64_t)dev, len);
+  if (tinycudart_trace()) fprintf(stderr,"[trace] host register %p+%zu -> dev %#llx\n", p, n, (unsigned long long)dev);
+  return g_lasterr=cudaSuccess;
+}
+cudaError_t cudaHostUnregister(void* p){
+  ensure_init(); if(!g_dev) return g_lasterr=cudaErrorNoDevice;
+  if (!host_register_on()) return g_lasterr=cudaSuccess;
+  pthread_mutex_lock(&g_reg_lock);
+  size_t i = 0;
+  while (i < g_nreg && g_reg[i].user != p) i++;
+  if (i == g_nreg) { pthread_mutex_unlock(&g_reg_lock); return g_lasterr=cudaErrorHostMemoryNotRegistered; }
+  hostreg_t r = g_reg[i];
+  g_reg[i] = g_reg[--g_nreg];
+  pthread_mutex_unlock(&g_reg_lock);
+  if (!r.mapped) return g_lasterr=cudaSuccess;   // nothing was pinned
+  // the card may still be reading or writing the pages: let it finish before they change under it
+  cudaError_t se = cudaDeviceSynchronize();
+  // private pages back at the same address, with the contents (still reachable through the alias)
+  void *m = mmap(r.base, r.len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (m == MAP_FAILED) {
+    fprintf(stderr, "[tinycudart] cudaHostUnregister: restoring %zu bytes at %p failed: %s\n", r.len, (void *)r.base, strerror(errno));
+    return g_lasterr=cudaErrorUnknown;   // the mapping stays registered-in-fact; nothing is freed under it
+  }
+  memcpy(r.base, r.alias, r.len);
+  devrange_del(r.dev);
+  tinynv_host_free_mapped(g_dev, r.handle);
+  return g_lasterr=(se==cudaSuccess?cudaSuccess:se);
+}
+cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned flags){
+  (void)flags; ensure_init();
+  if (!d || !h) return g_lasterr=cudaErrorInvalidValue;
+  uint64_t dev = 0;
+  if (tinycudart_host_devptr(h, &dev) != 0) {
+    static int told;
+    if (told++ < 4) fprintf(stderr, "[tinycudart] cudaHostGetDevicePointer(%p): not mapped host memory (cudaHostAllocMapped, "
+                                    "cudaHostRegister; TINYCUDART_HOST_MAP_ALL=1 maps every pinned allocation)\n", h);
+    *d = NULL;
+    return g_lasterr=cudaErrorInvalidValue;
+  }
+  *d = (void *)(uintptr_t)dev;
+  return g_lasterr=cudaSuccess;
+}

@@ -91,6 +91,14 @@ tinynv_status_t tinynv_memset(tinynv_stream_t, tinynv_devptr_t dst, int value, s
 // pinned host memory (honours the dext 32-segment DMA cap; may return TINYNV_ERR_INVALID → shim falls back to pageable)
 tinynv_status_t tinynv_host_alloc(tinynv_device_t, size_t, void** out);
 tinynv_status_t tinynv_host_free(tinynv_device_t, void*);
+// Host memory the card reads and writes directly ("mapped" pinned memory): *host is this process's mapping of the pages,
+// *dev the GPU address of the same pages. The firmware server allocates them (pinned by the kext, mapped into the card's
+// address space) and shares them with this process. uncached: the card does not keep the pages in its L2, so a flag the
+// host writes is seen by a polling kernel and the other way round. On the null device *dev is *host. *handle is what
+// tinynv_host_free_mapped takes back; it waits for the engine to go idle first, as tinynv_free does.
+tinynv_status_t tinynv_host_alloc_mapped(tinynv_device_t, size_t, int uncached, void** host, tinynv_devptr_t* dev,
+                                         void** handle);
+tinynv_status_t tinynv_host_free_mapped(tinynv_device_t, void* handle);
 
 // streams / events / launch
 tinynv_status_t tinynv_stream_create(tinynv_device_t, tinynv_stream_t* out);
