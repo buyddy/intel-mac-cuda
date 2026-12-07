@@ -115,6 +115,7 @@ For the installed service, edit the `ProgramArguments` array in `~/Library/Launc
 | `--power-limit WATTS` | Sets the initial board power limit for every card, for example `300`. A card that cannot accept the value keeps its default. Omit it to keep each card's default. |
 | `--max-clients N` | Sets the number of concurrent compute jobs per card, from 1 to 8. The default is 4. |
 | `--client-vram-mib N` | Caps VRAM allocations per compute client in MiB. Omit it to leave the cap unset. |
+| `--client-dma-mib N` | Caps the pinned host memory one compute client may hold, in MiB, when more than one client is allowed. The default is 1024, enough for engines that keep a large table in host memory the GPU reads directly (CUDA mapped or registered memory, such as QEngine's 970 MiB of Qwen4 embeddings); raise it if a job reports that the driver has no mapped memory for it. Pinned memory stays reserved in the server for reuse until it restarts. |
 | `--no-publish-ioreg` | Turns off IORegistry telemetry used by SwiftBar. Publishing is enabled by default. |
 
 Quit GPU workloads before restarting the service. Validate the edited plist with `plutil -lint`, then reload it so launchd reads the new arguments.

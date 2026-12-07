@@ -39,7 +39,7 @@ On the internal **RTX 3090**, Qwen3.5-9B Q4_K_M reached about **3,680–3,720 to
 
 ## Install
 
-1. Download and extract `intel-mac-cuda-driver-v0.2.0.zip`. Open its `README.md` and install `TinyGPUCompat.kext` for your boot method, then reboot. OpenCore requires Intel VT-d enabled and the documented IOMMU and GPU BAR settings. Clover and native Intel Mac installation are untested. Test native installation at your own risk. [Kext setup for each boot method](docs/kext-install.md#step-1-install-the-kext-for-your-system)
+1. Download and extract `intel-mac-cuda-driver-v0.2.1.zip`. Open its `README.md` and install `TinyGPUCompat.kext` for your boot method, then reboot. OpenCore requires Intel VT-d enabled and the documented IOMMU and GPU BAR settings. Clover and native Intel Mac installation are untested. Test native installation at your own risk. [Kext setup for each boot method](docs/kext-install.md#step-1-install-the-kext-for-your-system)
 2. From the extracted folder, run `sh ./install.sh` as your login user. It checks that the kext is attached, reuses verified firmware from installed files or caches, fetches missing files, and registers the firmware service with launchd.
 3. Enter `macuda/` and follow `BUILD.md` to build llama.cpp or whisper.cpp for your card. [Build instructions](docs/build-llama-cpp.md)
 
@@ -96,7 +96,7 @@ From the source checkout on Intel macOS with Apple Command Line Tools:
 sh tools/package_driver.sh
 ```
 
-The output is `dist/intel-mac-cuda-driver-v0.2.0.zip`. The packager reads the release number from [`VERSION`](VERSION) and includes the driver binaries, install scripts, SwiftBar monitor, and downstream build sources.
+The output is `dist/intel-mac-cuda-driver-v0.2.1.zip`. The packager reads the release number from [`VERSION`](VERSION) and includes the driver binaries, install scripts, SwiftBar monitor, and downstream build sources.
 
 ## Credits and licenses
 

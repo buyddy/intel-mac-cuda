@@ -749,9 +749,11 @@ static void print_usage(FILE *fp, const char *prog) {
   fprintf(fp,
           "usage: %s --version\n"
           "       %s [--if-present] [--wait-existing] [--boot-test] [--max-clients N] [--client-vram-mib N]\n"
+          "          [--client-dma-mib N]\n"
           "          [--power default|limit|lock] [--power-limit WATTS] [--[no-]publish-ioreg]\n"
           "          [--sock PATH | SOCK_PATH] [--launch | --list-cards | --device-id HEX]\n"
           "          --max-clients allows 1-%u concurrent jobs per card (default %u)\n"
+          "          --client-dma-mib caps the pinned host memory one job may hold in MiB (default 1024)\n"
           "       %s status [cardN] [--json] [--power-get] [--sock PATH]\n"
           "       %s set [cardN] [--power default|limit|lock] [--power-limit WATTS|default] [--json] [--sock PATH]\n"
           "          cardN is the CUDA ordinal (card0 = CUDA0); without it, status and set cover every card\n",
@@ -807,6 +809,7 @@ int main(int argc, char **argv) {
   int publish_ioreg = 1;
   uint64_t max_clients = FW_DEFAULT_CLIENTS;
   uint64_t client_vram_mib = 0;
+  uint64_t client_dma_mib = 0;
   const char *sock_path = FW_RM_DEFAULT_SOCK;
 
   for (int i = 1; i < argc; i++) {
@@ -845,6 +848,12 @@ int main(int argc, char **argv) {
       const char *value = argv[i][17] == '=' ? argv[i] + 18 : argv[++i];
       if (!value || parse_limit(value, UINT64_MAX >> 20, &client_vram_mib)) {
         fprintf(stderr, "fw-server: --client-vram-mib expects a positive number of MiB\n");
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--client-dma-mib") || !strncmp(argv[i], "--client-dma-mib=", 17)) {
+      const char *value = argv[i][16] == '=' ? argv[i] + 17 : argv[++i];
+      if (!value || parse_limit(value, UINT64_MAX >> 20, &client_dma_mib)) {
+        fprintf(stderr, "fw-server: --client-dma-mib expects a positive number of MiB\n");
         return 2;
       }
     } else if (!strcmp(argv[i], "--publish-ioreg")) {
@@ -971,6 +980,7 @@ int main(int argc, char **argv) {
   core.power_limit_mw = power_limit_mw;
   core.max_clients = (uint32_t)max_clients;
   core.client_vram_limit = client_vram_mib << 20;
+  core.client_dma_limit = client_dma_mib << 20;
   int boot_rc = boot_core(&core, &plat);
   if (boot_rc || g_stop_sig) {
     if (g_stop_sig) fprintf(stderr, "fw-server: interrupted by signal %d during startup\n", (int)g_stop_sig);

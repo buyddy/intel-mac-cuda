@@ -178,6 +178,7 @@ static void reset_core_preserving_state(fw_core_t *core) {
   uint32_t saved_boots = core->boot_count;
   uint32_t saved_max_clients = core->max_clients;
   uint64_t saved_client_vram_limit = core->client_vram_limit;
+  uint64_t saved_client_dma_limit = core->client_dma_limit;
   int saved_power_mode = core->power_mode;
   int saved_power_explicit = core->power_explicit;
   uint32_t saved_power_limit = core->power_limit_mw;
@@ -186,6 +187,7 @@ static void reset_core_preserving_state(fw_core_t *core) {
   core->boot_count = saved_boots;
   core->max_clients = saved_max_clients;
   core->client_vram_limit = saved_client_vram_limit;
+  core->client_dma_limit = saved_client_dma_limit;
   core->power_mode = saved_power_mode;
   core->power_explicit = saved_power_explicit;
   core->power_limit_mw = saved_power_limit;

@@ -18,7 +18,10 @@
 #define FW_DMA_POOL_SLOTS      512u
 #define FW_DMA_RESERVED_SLOTS  16u /* leave room for the server's own firmware DMA */
 #define FW_DMA_MIN_BYTES       0x4000u
-#define FW_CLIENT_DMA_BYTES   (512ull << 20)
+#define FW_CLIENT_DMA_BYTES   (1024ull << 20) /* default; --client-dma-mib sets it (CUDA mapped/registered host memory) */
+static uint64_t session_dma_limit(const fw_session_t *s) {
+  return s->core->client_dma_limit ? s->core->client_dma_limit : FW_CLIENT_DMA_BYTES;
+}
 #define FW_BOOST_REFRESH_NS   1000000000ULL /* refresh finite boost at most once per 1 s */
 #define FW_BOOST_FAST_NS       500000000ULL /* 0.5 s throttle when TINYNV_BOOST_SECS=1 */
 
@@ -849,7 +852,7 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
     if (bytes < FW_DMA_MIN_BYTES) bytes = FW_DMA_MIN_BYTES;
     if (s->core->max_clients > 1 &&
         (s->nsysmem_allocs >= (FW_DMA_POOL_SLOTS - FW_DMA_RESERVED_SLOTS) / s->core->max_clients ||
-         bytes > FW_CLIENT_DMA_BYTES - s->sysmem_used)) {
+         bytes > session_dma_limit(s) - s->sysmem_used)) {
       return set_err(resp, FW_RM_ERR_NOMEM, "session DMA quota exceeded", resp_payload, resp_buf_cap);
     }
 
@@ -858,7 +861,7 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
     if (tinynv_mm_map_sysmem_as(mm, s->root_pd, s->va, size, uncached, zero, map_va, &rec.vmap)) {
       return set_err(resp, mm->wedged ? FW_RM_ERR_IO : FW_RM_ERR_NOMEM, tinynv_last_error(), resp_payload, resp_buf_cap);
     }
-    if (s->core->max_clients > 1 && rec.vmap.size > FW_CLIENT_DMA_BYTES - s->sysmem_used) {
+    if (s->core->max_clients > 1 && rec.vmap.size > session_dma_limit(s) - s->sysmem_used) {
       tinynv_mm_vmap_free_as(mm, s->root_pd, s->va, &rec.vmap);
       return set_err(resp, FW_RM_ERR_NOMEM, "session DMA quota exceeded", resp_payload, resp_buf_cap);
     }

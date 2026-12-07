@@ -32,6 +32,7 @@ typedef struct {
   uint32_t     active_sessions;
   uint32_t     session_slots;
   uint64_t     client_vram_limit;
+  uint64_t     client_dma_limit;      /* pinned host memory per session when max_clients > 1; 0 = 512 MiB */
   int          recovery_pending;
   int          power_mode;            /* FW_RM_POWER_MODE_DEFAULT / LIMIT / LOCK */
   int          power_explicit;        /* 1 if --power was explicitly configured at startup */
