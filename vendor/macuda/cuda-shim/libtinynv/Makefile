@@ -15,7 +15,10 @@ CFLAGS  += -isysroot $(SDK)
 endif
 # absolute, from the source tree: a relative firmware path finds the images from one directory and not from another,
 # which turns a missing fetch into a test that passes without testing anything
-CFLAGS  += -DTINYNV_FW_DEFAULT_DIR=\"$(abspath third_party/firmware)\"
+# (a build for others names the installed firmware instead, e.g. TINYNV_FW_DEFAULT_DIR=/usr/local/share/tinygpu-fw/firmware:
+# the default is compiled in, and the source tree's path names the build machine's folders)
+TINYNV_FW_DEFAULT_DIR ?= $(abspath third_party/firmware)
+CFLAGS  += -DTINYNV_FW_DEFAULT_DIR=\"$(TINYNV_FW_DEFAULT_DIR)\"
 PYTHON  ?= python3
 # NVIDIA's own headers, fetched by tools/fetch_nv_headers.sh and never committed (see .gitignore)
 NVSRC   := third_party/open-gpu-kernel-modules-81fe4fb417c8ac3b9bdcc1d56827d116743892a5
