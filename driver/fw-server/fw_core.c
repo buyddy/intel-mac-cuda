@@ -806,7 +806,8 @@ int fw_core_fill_hello(const fw_core_t *core, uint32_t session_seq, fw_rm_hello_
   hr->die_geom[3] = core->max_warps_per_sm;
   hr->mmu_ver = (uint32_t)d->mmu_ver;
   hr->session_seq = session_seq;
-  hr->caps_mask = FW_RM_CAP_SYSMEM_CMD | FW_RM_CAP_SYSMEM_GPFIFO | FW_RM_CAP_POWER_TEXT | FW_RM_CAP_POWER_LIMIT;
+  hr->caps_mask = FW_RM_CAP_SYSMEM_CMD | FW_RM_CAP_SYSMEM_GPFIFO | FW_RM_CAP_POWER_TEXT | FW_RM_CAP_POWER_LIMIT |
+                  FW_RM_CAP_VMM;
   if (core->max_clients > 1) hr->caps_mask |= FW_RM_CAP_MULTI_CLIENT;
   if (core->plat && core->plat->ops && core->plat->ops->dma_import) hr->caps_mask |= FW_RM_CAP_SYSMEM_IMPORT;
   snprintf(hr->fw_ver, sizeof(hr->fw_ver), "%s", TINYNV_FW_VER);

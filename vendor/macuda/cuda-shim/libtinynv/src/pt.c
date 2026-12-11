@@ -96,6 +96,35 @@ static uint64_t entry_target(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint32_t id
   return NV_GET_E(w, NV_MMU_VER3_PDE, ADDRESS) << 12;
 }
 
+// What one address translates to through the tree at `root`: 1 and the physical address (and TINYNV_PTE_* flags) when a
+// valid page covers it, 0 when nothing does, -1 on a walk failure. Read-only; for tests and diagnostics.
+int tinynv_mm_translate(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t *paddr, uint32_t *flags) {
+  tinynv_pt_walk_t w;
+  tinynv_pt_walk_begin(&w, mm, root, vaddr & ~(PAGE - 1), 0);
+  uint64_t left = PAGE, off = 0;
+  tinynv_pt_run_t run;
+  int rc = tinynv_pt_walk_next(&w, &left, &off, 0, &run);
+  if (rc <= 0) return rc;
+  if (!tinynv_pt_valid(mm, &run.pt, run.idx) || !tinynv_pt_is_page(mm, &run.pt, run.idx)) return 0;
+  uint64_t e[2];
+  entry_read(mm, &run.pt, run.idx, e);
+  uint64_t base, aperture;
+  uint32_t f = 0;
+  if (mm->dev->mmu_ver == 2) {
+    base = NV_GET_E(e, NV_MMU_VER2_PTE, ADDRESS_SYS) << 12;
+    aperture = NV_GET_E(e, NV_MMU_VER2_PTE, APERTURE);
+    if (NV_GET_E(e, NV_MMU_VER2_PTE, VOL)) f |= TINYNV_PTE_UNCACHED;
+  } else {
+    base = NV_GET_E(e, NV_MMU_VER3_PTE, ADDRESS_SYS) << 12;
+    aperture = NV_GET_E(e, NV_MMU_VER3_PTE, APERTURE);
+    if (NV_GET_E(e, NV_MMU_VER3_PTE, PCF) == TINYNV_PCF_RW_UNCACHED) f |= TINYNV_PTE_UNCACHED;
+  }
+  if (aperture == 2) f |= TINYNV_PTE_SYSMEM;
+  if (paddr) *paddr = base + ((vaddr - mm->va_base) & (run.covers - 1));
+  if (flags) *flags = f;
+  return 1;
+}
+
 // an entry at this level can cover a whole span only if the level is near the bottom and the physical address lines up
 static int supports_huge_page(tinynv_mm_t *mm, const tinynv_pt_t *pt, uint64_t paddr) {
   return pt->lv >= mm->levels - 3 && paddr % pte_covers(mm, pt->lv) == 0;

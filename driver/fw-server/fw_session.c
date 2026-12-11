@@ -183,6 +183,72 @@ static int map_imported(tinynv_mm_t *mm, uint64_t root, tinynv_tlsf_t *va_alloc,
   return 0;
 }
 
+/* ---- virtual memory management (FW_RM_CAP_VMM) ----
+ *
+ * A reservation is a range of the session's own address space (its TLSF): nothing else of this session or any other is
+ * ever placed in it, so the only entries its page tables can hold are this session's MEM_MAP mappings, which the
+ * session tracks. That is what lets MEM_MAP clear a range it failed to finish mapping without touching anyone's memory.
+ * The limits bound what one client can make the server hold in its own heap. */
+#define FW_VMM_MAX_RESVS 65536u
+#define FW_VMM_MAX_MAPS  (1u << 20)
+
+static int grow_array(void **arr, size_t *cap, size_t n, size_t elem) {
+  if (n < *cap) return 0;
+  size_t ncap = *cap ? *cap * 2 : 32;
+  void *na = realloc(*arr, ncap * elem);
+  if (!na) return -ENOMEM;
+  *arr = na;
+  *cap = ncap;
+  return 0;
+}
+
+/* The reservation that holds all of [va, va + size), or -1. */
+static ssize_t find_resv(const fw_session_t *s, uint64_t va, uint64_t size) {
+  for (size_t i = 0; i < s->nva_resvs; i++) {
+    const fw_va_resv_t *r = &s->va_resvs[i];
+    if (va >= r->va && va - r->va < r->size && size <= r->size - (va - r->va)) return (ssize_t)i;
+  }
+  return -1;
+}
+
+static int handle_is_mapped(const fw_session_t *s, uint64_t handle, int sysmem) {
+  for (size_t i = 0; i < s->nmem_maps; i++)
+    if (s->mem_maps[i].handle == handle && s->mem_maps[i].sysmem == sysmem) return 1;
+  return 0;
+}
+
+/* The physical pieces of a handle that [off, off + size) covers, cut to exactly that span. */
+static int slice_ranges(const tinynv_vmap_t *m, uint64_t off, uint64_t size, tinynv_paddr_range_t **out, int *nout) {
+  *out = NULL;
+  *nout = 0;
+  tinynv_paddr_range_t *r = calloc((size_t)(m->nranges ? m->nranges : 1), sizeof(*r));
+  if (!r) return -ENOMEM;
+  uint64_t pos = 0, end = off + size;
+  int n = 0;
+  for (int i = 0; i < m->nranges && pos < end; i++) {
+    uint64_t lo = pos, hi = pos + m->ranges[i].size;
+    pos = hi;
+    if (hi <= off) continue;
+    uint64_t a = lo > off ? lo : off, b = hi < end ? hi : end;
+    r[n++] = (tinynv_paddr_range_t){.paddr = m->ranges[i].paddr + (a - lo), .size = b - a};
+  }
+  *out = r;
+  *nout = n;
+  return 0;
+}
+
+/* Clear a mapping's entries and wait for the MMU to drop them. A failure means the card may still reach the memory, so
+ * the MMU is marked wedged (as tinynv_mm_vmap_free_as does): nothing is handed out again until recovery. */
+static int unmap_mem_map(fw_session_t *s, uint64_t va, uint64_t size) {
+  tinynv_mm_t *mm = &s->core->gpu.mm;
+  if (mm->wedged || s->rm_wedged) return -1;
+  if (tinynv_mm_unmap_range(mm, s->root_pd, va, size)) {
+    mm->wedged = 1;
+    return -1;
+  }
+  return 0;
+}
+
 static void free_one_queue_mem(fw_session_t *s, fw_chan_q_t *q) {
   tinynv_mm_t *mm = &s->core->gpu.mm;
   for (int i = 0; i < q->ngrctx; i++) {
@@ -706,6 +772,16 @@ int fw_session_cleanup(fw_session_t *s) {
     (void)channel_close_internal(s, s->chan_open);
   }
 
+  /* 5a. VMM mappings come out first: the memory behind them is freed with its handles below. A failed unmap wedges the
+   * MMU, and then free_session_mapping quarantines every handle instead of freeing it. The reservations' address
+   * ranges go with the TLSF in step 6. */
+  for (size_t i = 0; i < s->nmem_maps; i++) {
+    if (unmap_mem_map(s, s->mem_maps[i].va, s->mem_maps[i].size)) break;
+  }
+  for (size_t i = 0; i < s->nva_resvs; i++) {
+    tinynv_va_ledger_free(s->va_resvs[i].va, s->va_resvs[i].size);
+  }
+
   /* 5. Unmap & free all remaining client VRAM and sysmem allocations. */
   for (size_t i = 0; i < s->nvram_allocs; i++) {
     free_session_mapping(s, &s->vram_allocs[i].vmap);
@@ -731,9 +807,15 @@ int fw_session_cleanup(fw_session_t *s) {
   free(s->pt_pages);
   free(s->vram_allocs);
   free(s->sysmem_allocs);
+  free(s->va_resvs);
+  free(s->mem_maps);
   s->pt_pages = NULL;
   s->vram_allocs = NULL;
   s->sysmem_allocs = NULL;
+  s->va_resvs = NULL;
+  s->mem_maps = NULL;
+  s->nva_resvs = s->cap_va_resvs = 0;
+  s->nmem_maps = s->cap_mem_maps = 0;
   s->npt_pages = s->cap_pt_pages = 0;
   s->nvram_allocs = s->cap_vram_allocs = 0;
   s->nsysmem_allocs = s->cap_sysmem_allocs = 0;
@@ -864,6 +946,9 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
   case RM_CMD_VRAM_FREE: {
     ssize_t idx = find_res(s->vram_allocs, s->nvram_allocs, req->a0);
     if (idx < 0) return set_err(resp, FW_RM_ERR_NOENT, "unknown VRAM handle", resp_payload, resp_buf_cap);
+    if (handle_is_mapped(s, req->a0, 0))
+      return set_err(resp, FW_RM_ERR_BUSY, "VRAM handle is still mapped (RM_CMD_MEM_UNMAP it first)", resp_payload,
+                     resp_buf_cap);
     fw_res_alloc_t *r = &s->vram_allocs[idx];
     if (r->cpu_vis) s->bar_used -= r->vmap.size;
     else s->vram_used -= r->vmap.size;
@@ -983,10 +1068,161 @@ static int handle_request(fw_session_t *s, const fw_rm_req_t *req, const void *r
   case RM_CMD_SYSMEM_FREE: {
     ssize_t idx = find_res(s->sysmem_allocs, s->nsysmem_allocs, req->a0);
     if (idx < 0) return set_err(resp, FW_RM_ERR_NOENT, "unknown sysmem handle", resp_payload, resp_buf_cap);
+    if (handle_is_mapped(s, req->a0, 1))
+      return set_err(resp, FW_RM_ERR_BUSY, "sysmem handle is still mapped (RM_CMD_MEM_UNMAP it first)", resp_payload,
+                     resp_buf_cap);
     if (!s->sysmem_allocs[idx].imported) s->sysmem_used -= s->sysmem_allocs[idx].vmap.size;
     tinynv_mm_vmap_free_as(mm, s->root_pd, s->va, &s->sysmem_allocs[idx].vmap);
     s->sysmem_allocs[idx] = s->sysmem_allocs[--s->nsysmem_allocs];
     if (mm->wedged) return set_err(resp, FW_RM_ERR_IO, tinynv_last_error(), resp_payload, resp_buf_cap);
+    return 0;
+  }
+
+  case RM_CMD_VA_RESERVE: {
+    uint64_t size = req->a0;
+    uint64_t align = req->a1 ? req->a1 : (2ull << 20);
+    if (!size || size > TINYNV_GPU_VA_SIZE || req->a2 || align < TINYNV_MAP_PAGE || (align & (align - 1u)) ||
+        align > TINYNV_GPU_VA_SIZE) {
+      return set_err(resp, FW_RM_ERR_INVALID, "invalid VA reservation (size, or alignment not a power of two >= 4 KiB)",
+                     resp_payload, resp_buf_cap);
+    }
+    if (s->nva_resvs >= FW_VMM_MAX_RESVS) {
+      return set_err(resp, FW_RM_ERR_NOMEM, "too many VA reservations", resp_payload, resp_buf_cap);
+    }
+    uint64_t bytes = align_up_u64(size, TINYNV_MAP_PAGE);
+    if (grow_array((void **)&s->va_resvs, &s->cap_va_resvs, s->nva_resvs, sizeof(*s->va_resvs))) {
+      return set_err(resp, FW_RM_ERR_NOMEM, "out of memory tracking VA reservation", resp_payload, resp_buf_cap);
+    }
+    uint64_t va = tinynv_mm_alloc_va_from(mm, s->va, bytes, align);
+    if (va == TINYNV_BAD_ADDR) {
+      return set_err(resp, mm->wedged ? FW_RM_ERR_IO : FW_RM_ERR_NOMEM, tinynv_last_error(), resp_payload, resp_buf_cap);
+    }
+    s->va_resvs[s->nva_resvs++] = (fw_va_resv_t){.va = va, .size = bytes};
+    resp->r0 = va;
+    resp->r1 = bytes;
+    return 0;
+  }
+
+  case RM_CMD_VA_FREE: {
+    ssize_t idx = -1;
+    for (size_t i = 0; i < s->nva_resvs; i++) {
+      if (s->va_resvs[i].va == req->a0) idx = (ssize_t)i;
+    }
+    if (idx < 0) return set_err(resp, FW_RM_ERR_NOENT, "unknown VA reservation", resp_payload, resp_buf_cap);
+    if (s->va_resvs[idx].nmaps) {
+      return set_err(resp, FW_RM_ERR_BUSY, "VA reservation still has mappings (RM_CMD_MEM_UNMAP them first)",
+                     resp_payload, resp_buf_cap);
+    }
+    tinynv_va_ledger_free(s->va_resvs[idx].va, s->va_resvs[idx].size);
+    tinynv_tlsf_release(s->va, s->va_resvs[idx].va);
+    s->va_resvs[idx] = s->va_resvs[--s->nva_resvs];
+    return 0;
+  }
+
+  case RM_CMD_MEM_MAP: {
+    fw_rm_mem_map_req_t m;
+    if (req->payload_len != sizeof(m) || !req_payload) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_MAP needs a fw_rm_mem_map_req_t payload", resp_payload, resp_buf_cap);
+    }
+    memcpy(&m, req_payload, sizeof(m));
+    if ((m.flags & ~(FW_RM_MEM_MAP_SYSMEM | FW_RM_MEM_MAP_UNCACHED)) || m._pad) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_MAP: unknown flags", resp_payload, resp_buf_cap);
+    }
+    if (!m.size || ((m.va | m.size | m.offset) & (TINYNV_MAP_PAGE - 1u))) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_MAP: va, size and offset must be nonzero multiples of 4 KiB",
+                     resp_payload, resp_buf_cap);
+    }
+    if (m.va + m.size < m.va || m.offset + m.size < m.offset) {
+      return set_err(resp, FW_RM_ERR_OVERFLOW, "MEM_MAP: range wraps", resp_payload, resp_buf_cap);
+    }
+    ssize_t ri = find_resv(s, m.va, m.size);
+    if (ri < 0) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_MAP: the range is not inside one VA reservation", resp_payload,
+                     resp_buf_cap);
+    }
+    int sysmem = (m.flags & FW_RM_MEM_MAP_SYSMEM) != 0;
+    const fw_res_alloc_t *arr = sysmem ? s->sysmem_allocs : s->vram_allocs;
+    ssize_t hi = find_res(arr, sysmem ? s->nsysmem_allocs : s->nvram_allocs, m.handle);
+    if (hi < 0) {
+      return set_err(resp, FW_RM_ERR_NOENT, sysmem ? "unknown sysmem handle" : "unknown VRAM handle", resp_payload,
+                     resp_buf_cap);
+    }
+    const fw_res_alloc_t *h = &arr[hi];
+    if (h->vmap.va || h->imported) {
+      return set_err(resp, FW_RM_ERR_INVALID,
+                     "MEM_MAP: the handle has an address of its own (allocate it without MAP_VA / MAP_GPU)",
+                     resp_payload, resp_buf_cap);
+    }
+    if (m.offset > h->vmap.size || m.size > h->vmap.size - m.offset) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_MAP: past the end of the handle", resp_payload, resp_buf_cap);
+    }
+    for (size_t i = 0; i < s->nmem_maps; i++) {
+      const fw_mem_map_t *o = &s->mem_maps[i];
+      if (m.va < o->va + o->size && o->va < m.va + m.size) {
+        return set_err(resp, FW_RM_ERR_BUSY, "MEM_MAP: part of the range is already mapped", resp_payload, resp_buf_cap);
+      }
+    }
+    if (s->nmem_maps >= FW_VMM_MAX_MAPS ||
+        grow_array((void **)&s->mem_maps, &s->cap_mem_maps, s->nmem_maps, sizeof(*s->mem_maps))) {
+      return set_err(resp, FW_RM_ERR_NOMEM, "too many mappings", resp_payload, resp_buf_cap);
+    }
+    tinynv_paddr_range_t *sub = NULL;
+    int nsub = 0;
+    if (slice_ranges(&h->vmap, m.offset, m.size, &sub, &nsub)) {
+      return set_err(resp, FW_RM_ERR_NOMEM, "out of memory slicing the handle", resp_payload, resp_buf_cap);
+    }
+    uint32_t pte = (sysmem ? TINYNV_PTE_SYSMEM : 0) | ((m.flags & FW_RM_MEM_MAP_UNCACHED) ? TINYNV_PTE_UNCACHED : 0);
+    int rc = tinynv_mm_map_range(mm, s->root_pd, m.va, m.size, sub, nsub, pte);
+    free(sub);
+    if (rc) {
+      /* nothing else was mapped there (checked above), so whatever got written is ours to clear */
+      char why[256];
+      snprintf(why, sizeof(why), "%s", tinynv_last_error());
+      (void)unmap_mem_map(s, m.va, m.size);
+      return set_err(resp, mm->wedged ? FW_RM_ERR_IO : FW_RM_ERR_NOMEM, why, resp_payload, resp_buf_cap);
+    }
+    /* map_range's own invalidate does not wait; a remap can replace a table entry the MMU walked before, so wait here
+     * (not on any launch path) and the first kernel after this sees the new entries */
+    if (tinynv_mm_invalidate(mm, s->root_pd)) {
+      mm->wedged = 1;
+      return set_err(resp, FW_RM_ERR_IO, tinynv_last_error(), resp_payload, resp_buf_cap);
+    }
+    s->mem_maps[s->nmem_maps++] = (fw_mem_map_t){.va = m.va, .size = m.size, .handle = m.handle, .sysmem = sysmem};
+    s->va_resvs[ri].nmaps++;
+    return 0;
+  }
+
+  case RM_CMD_MEM_UNMAP: {
+    uint64_t va = req->a0, size = req->a1;
+    if (!size || ((va | size) & (TINYNV_MAP_PAGE - 1u)) || va + size < va) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_UNMAP: va and size must be nonzero multiples of 4 KiB",
+                     resp_payload, resp_buf_cap);
+    }
+    ssize_t ri = find_resv(s, va, size);
+    if (ri < 0) {
+      return set_err(resp, FW_RM_ERR_INVALID, "MEM_UNMAP: the range is not inside one VA reservation", resp_payload,
+                     resp_buf_cap);
+    }
+    size_t inside = 0;
+    for (size_t i = 0; i < s->nmem_maps; i++) {
+      const fw_mem_map_t *o = &s->mem_maps[i];
+      if (!(va < o->va + o->size && o->va < va + size)) continue;
+      if (o->va < va || o->va + o->size > va + size) {
+        return set_err(resp, FW_RM_ERR_INVALID, "MEM_UNMAP: the range cuts a mapping in two", resp_payload,
+                       resp_buf_cap);
+      }
+      inside++;
+    }
+    if (!inside) return set_err(resp, FW_RM_ERR_NOENT, "MEM_UNMAP: nothing is mapped there", resp_payload, resp_buf_cap);
+    for (size_t i = s->nmem_maps; i-- > 0;) {
+      const fw_mem_map_t *o = &s->mem_maps[i];
+      if (!(o->va >= va && o->va + o->size <= va + size)) continue;
+      if (unmap_mem_map(s, o->va, o->size)) {
+        return set_err(resp, FW_RM_ERR_IO, tinynv_last_error(), resp_payload, resp_buf_cap);
+      }
+      s->mem_maps[i] = s->mem_maps[--s->nmem_maps];
+      s->va_resvs[ri].nmaps--;
+    }
     return 0;
   }
 

@@ -30,6 +30,7 @@
 #define FW_RM_CAP_MULTI_CLIENT    (1ull << 5) /* concurrent compute sessions are enabled */
 #define FW_RM_CAP_POWER_LIMIT     (1ull << 6) /* RM_CMD_POWER_SET/GET accept the watt-limit selectors */
 #define FW_RM_CAP_SYSMEM_IMPORT   (1ull << 7) /* RM_CMD_SYSMEM_EXPORT / RM_CMD_SYSMEM_IMPORT share host buffers between cards */
+#define FW_RM_CAP_VMM             (1ull << 8) /* RM_CMD_VA_RESERVE / VA_FREE / MEM_MAP / MEM_UNMAP (CUDA's cuMem* model) */
 
 /* RM_CMD_VRAM_ALLOC flags */
 #define FW_RM_VRAM_CONTIG   (1ull << 0)
@@ -81,6 +82,21 @@ enum {
   /* Send the fd of one of this session's RM_CMD_SYSMEM_ALLOC buffers again (a0 = handle), for an import on another
    * card. The reply carries the fd with SCM_RIGHTS and r0 = the buffer's size. */
   RM_CMD_SYSMEM_EXPORT = 0x16,
+  /* Virtual memory management (FW_RM_CAP_VMM): physical memory and the addresses it is seen at are separate, as in
+   * CUDA's cuMemCreate / cuMemAddressReserve / cuMemMap. The physical side is an RM_CMD_VRAM_ALLOC without
+   * FW_RM_VRAM_MAP_VA or an RM_CMD_SYSMEM_ALLOC without FW_RM_SYSMEM_MAP_GPU; such a handle has no address until it
+   * is mapped here, and its FREE is refused (FW_RM_ERR_BUSY) while any of it is mapped.
+   *
+   * VA_RESERVE: a0 = size, a1 = alignment (0: 2 MiB), a2 = 0. r0 = the address. Nothing is mapped in it yet.
+   * VA_FREE:    a0 = an address VA_RESERVE returned. Refused (FW_RM_ERR_BUSY) while anything is mapped in it.
+   * MEM_MAP:    payload fw_rm_mem_map_req_t: [offset, offset + size) of a handle at [va, va + size), inside one
+   *             reservation and over nothing mapped. Returns once the MMU has dropped what it had cached there.
+   * MEM_UNMAP:  a0 = va, a1 = size: whole MEM_MAP mappings of one reservation, every one inside the range. Returns
+   *             once the MMU invalidate has completed; the caller makes sure no work still uses the range. */
+  RM_CMD_VA_RESERVE    = 0x17,
+  RM_CMD_VA_FREE       = 0x18,
+  RM_CMD_MEM_MAP       = 0x19,
+  RM_CMD_MEM_UNMAP     = 0x1a,
   RM_CMD_CHANNEL_OPEN  = 0x20,
   RM_CMD_CHANNEL_CLOSE = 0x21,
   RM_CMD_SUBMIT_KICK   = 0x30,
@@ -235,6 +251,21 @@ typedef struct {
   uint64_t actual_size;
 } fw_rm_sysmem_alloc_resp_t;
 _Static_assert(sizeof(fw_rm_sysmem_alloc_resp_t) == 24, "fw_rm_sysmem_alloc_resp_t size");
+
+/* RM_CMD_MEM_MAP flags */
+#define FW_RM_MEM_MAP_SYSMEM   (1u << 0) /* handle is an RM_CMD_SYSMEM_ALLOC handle, else an RM_CMD_VRAM_ALLOC one */
+#define FW_RM_MEM_MAP_UNCACHED (1u << 1) /* the card does not keep the pages in its L2 */
+
+/* RM_CMD_MEM_MAP request payload (va, size and offset are multiples of 4 KiB) */
+typedef struct {
+  uint64_t va;
+  uint64_t size;
+  uint64_t handle;
+  uint64_t offset;
+  uint32_t flags;  /* FW_RM_MEM_MAP_* */
+  uint32_t _pad;   /* 0 */
+} fw_rm_mem_map_req_t;
+_Static_assert(sizeof(fw_rm_mem_map_req_t) == 40, "fw_rm_mem_map_req_t size");
 
 typedef struct {
   uint64_t pa_free;

@@ -122,6 +122,8 @@ typedef struct tinynv_queue {
 void tinynv_vmap_free(tinynv_mm_t *mm, tinynv_vmap_t *m);
 void tinynv_mm_vmap_free_as(tinynv_mm_t *mm, uint64_t root, struct tinynv_tlsf *va_alloc, tinynv_vmap_t *m);
 int tinynv_mm_unmap_range(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t size);
+// 1 and the physical address + TINYNV_PTE_* flags when a valid page covers vaddr, 0 when none does, -1 on failure
+int tinynv_mm_translate(tinynv_mm_t *mm, uint64_t root, uint64_t vaddr, uint64_t *paddr, uint32_t *flags);
 int tinynv_mm_invalidate(tinynv_mm_t *mm, uint64_t root);
 
 // A buffer, allocated the way the oracle's allocator does: host memory or video memory depending on what the caller needs

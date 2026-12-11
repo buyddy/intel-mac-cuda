@@ -1403,6 +1403,97 @@ tinynv_status_t tinynv_host_map_on(tinynv_device_t owner, void *handle, tinynv_d
   return TINYNV_OK;
 }
 
+// *** virtual memory management (a firmware server with FW_RM_CAP_VMM)
+//
+// A handle is the tinynv_vmap_t of an allocation made without an address (in_sysmem says which kind); the server keeps
+// the physical pages and the page tables, so everything here is one RPC under the card's lock.
+
+int tinynv_vmm_supported(tinynv_device_t d) {
+  if (!d) return 0;
+  announce(d);
+  if (!d->has_pci || booted(d) || !d->rm) return 0;
+  return tinynv_rm_has_vmm(d->rm);
+}
+
+tinynv_status_t tinynv_vmm_reserve(tinynv_device_t d, size_t size, size_t align, tinynv_devptr_t *va) {
+  if (!va || !size) return TINYNV_ERR_INVALID;
+  *va = 0;
+  if (!tinynv_vmm_supported(d)) return TINYNV_ERR_UNSUPPORTED;
+  uint64_t v = 0;
+  pthread_mutex_lock(&d->lock);
+  int rc = tinynv_rm_va_reserve(d->rm, size, align, &v, NULL);
+  pthread_mutex_unlock(&d->lock);
+  if (rc || !v) return TINYNV_ERR_OOM;
+  *va = (tinynv_devptr_t)v;
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vmm_unreserve(tinynv_device_t d, tinynv_devptr_t va) {
+  if (!d || !d->has_pci || !d->rm) return TINYNV_ERR_INVALID;
+  if (d->torn_down) return TINYNV_OK;   // (the session and its address space are gone already)
+  pthread_mutex_lock(&d->lock);
+  int rc = tinynv_rm_va_free(d->rm, (uint64_t)va);
+  pthread_mutex_unlock(&d->lock);
+  return rc ? TINYNV_ERR_INVALID : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vmm_create(tinynv_device_t d, size_t size, int host, void **handle) {
+  if (!handle || !size) return TINYNV_ERR_INVALID;
+  *handle = NULL;
+  if (!tinynv_vmm_supported(d)) return TINYNV_ERR_UNSUPPORTED;
+  tinynv_vmap_t *m = calloc(1, sizeof(*m));
+  if (!m) return TINYNV_ERR_OOM;
+  pthread_mutex_lock(&d->lock);
+  // video memory in 2 MiB pieces where it can (PALLOC_RANGES), so a 2 MiB-aligned mapping of it is one entry a piece
+  int rc = host ? tinynv_rm_sysmem_alloc(d->rm, size, 0, 0, 0, m)
+                : tinynv_rm_vram_alloc(d->rm, size, 2ull << 20, 0, 0, 0, 0, 0, m);
+  pthread_mutex_unlock(&d->lock);
+  if (rc || !m->rm_handle) {
+    free(m);
+    return TINYNV_ERR_OOM;
+  }
+  *handle = m;
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vmm_destroy(tinynv_device_t d, void *handle) {
+  if (!handle) return TINYNV_OK;
+  if (!d || !d->has_pci || !d->rm) return TINYNV_ERR_INVALID;
+  tinynv_vmap_t *m = handle;
+  int rc = 0;
+  pthread_mutex_lock(&d->lock);
+  // refused while any of it is mapped: then nothing is freed and the handle stays valid
+  if (!d->torn_down) rc = tinynv_rm_vmm_free(d->rm, m);
+  pthread_mutex_unlock(&d->lock);
+  if (rc) return TINYNV_ERR_INVALID;
+  free(m);
+  return TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vmm_map(tinynv_device_t d, tinynv_devptr_t va, size_t size, void *handle, size_t offset) {
+  if (!handle || !size) return TINYNV_ERR_INVALID;
+  if (!tinynv_vmm_supported(d)) return TINYNV_ERR_UNSUPPORTED;
+  pthread_mutex_lock(&d->lock);
+  int rc = tinynv_rm_mem_map(d->rm, (uint64_t)va, size, handle, offset, 0);
+  pthread_mutex_unlock(&d->lock);
+  return rc ? TINYNV_ERR_INVALID : TINYNV_OK;
+}
+
+tinynv_status_t tinynv_vmm_unmap(tinynv_device_t d, tinynv_devptr_t va, size_t size) {
+  if (!size) return TINYNV_ERR_INVALID;
+  if (!d || !d->has_pci || !d->rm) return TINYNV_ERR_INVALID;
+  if (d->torn_down) return TINYNV_OK;
+  pthread_mutex_lock(&d->lock);
+  // work already queued may still read or write the range: it finishes before the entries go (cudaFree's rule)
+  if (d->booted && tinynv_exec_idle(&d->exec)) {
+    pthread_mutex_unlock(&d->lock);
+    return TINYNV_ERR_DRIVER;
+  }
+  int rc = tinynv_rm_mem_unmap(d->rm, (uint64_t)va, size);
+  pthread_mutex_unlock(&d->lock);
+  return rc ? TINYNV_ERR_INVALID : TINYNV_OK;
+}
+
 // *** streams, events, launch
 
 tinynv_status_t tinynv_stream_create(tinynv_device_t d, tinynv_stream_t *out) {

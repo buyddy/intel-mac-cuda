@@ -36,7 +36,7 @@ all: $(NV_LIB) $(CUDART) $(CUBLAS) $(BUILD)/link_smoke $(BUILD)/cublas_contract 
 $(NV_LIB): FORCE
 	@$(MAKE) --no-print-directory -C libtinynv BUILD=$(NV_BUILD) CC="cc $(SYSROOT)"
 
-$(CUDART): $(BUILD)/cudart.o $(BUILD)/fatbin.o $(BUILD)/hostpool.o $(BUILD)/cudart_api.o $(BUILD)/compat_newer.o $(BUILD)/graph.o $(BUILD)/demangle.o $(BUILD)/copy2d_cubin.o $(BUILD)/copy1d_cubin.o $(BUILD)/keepalive_cubin.o
+$(CUDART): $(BUILD)/cudart.o $(BUILD)/fatbin.o $(BUILD)/hostpool.o $(BUILD)/cudart_api.o $(BUILD)/compat_newer.o $(BUILD)/graph.o $(BUILD)/vmm.o $(BUILD)/demangle.o $(BUILD)/copy2d_cubin.o $(BUILD)/copy1d_cubin.o $(BUILD)/keepalive_cubin.o
 	ar rcs $@ $^
 # the strided-copy kernel travels inside the runtime the same way (libtinycudart/copy2d.cu, built by the remote nvcc)
 $(BUILD)/copy2d_cubin.c: libtinycudart/copy2d$(CUBIN_SUF).cubin
@@ -90,6 +90,9 @@ $(BUILD)/cublas_contract: test/cublas_contract.c $(CUDART) $(CUBLAS) $(NV_LIB)
 $(BUILD)/link_smoke: test/link_smoke.c $(CUDART) $(CUBLAS) $(NV_LIB)
 	$(CC) $(CFLAGS) -I$(CUDA_INC) $< $(CUDART) $(CUBLAS) $(NV_LIB) $(DEMANGLE) -lc++ -o $@
 $(BUILD)/splitk_dispatch: test/splitk_dispatch.c $(CUDART) $(CUBLAS) $(NV_LIB)
+	$(CC) $(CFLAGS) -I$(CUDA_INC) $< $(CUDART) $(CUBLAS) $(NV_LIB) $(DEMANGLE) -lc++ -o $@
+# virtual memory management (cuMem*) ON THE CARD: a probe needing tinygpu-fw-server 1.5.0+, never run by make test
+$(BUILD)/vmm_card: test/vmm_card.c $(CUDART) $(CUBLAS) $(NV_LIB)
 	$(CC) $(CFLAGS) -I$(CUDA_INC) $< $(CUDART) $(CUBLAS) $(NV_LIB) $(DEMANGLE) -lc++ -o $@
 # the split-K kernel ON THE CARD through libtinynv (D's gate S1 on prereg b79fb72f); a probe, run by nv_shim_step.sh, never by make test
 $(BUILD)/splitk_card: test/splitk_card.c $(NV_LIB)

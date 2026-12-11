@@ -123,6 +123,24 @@ physical cards and QEngine's tensor parallelism are not tested yet. Sharing host
 firmware server 1.4.2 or later (driver kit 0.2.2). With an older server, single-card use is unchanged, and the shared
 mapping fails with a message saying the server needs updating.
 
+### Virtual memory management (cuMem*)
+
+An engine can reserve card addresses first and put memory behind them later, in pieces, as CUDA's `cuMem*` calls do.
+PolyStrata uses this to grow its attention cache with the conversation and give the room back afterwards, moving
+experts out of the card's memory and back in.
+
+- **The shim:** `include/tinycudart_vmm.h` (libtinycudart) carries reserve / free, create / release, map / unmap and
+  set-access on 2 MiB pieces, from video memory or pinned host memory. An engine's compat layer exposes them as the
+  driver API, with `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` from `tinycudart_vmm_supported()`.
+- **The firmware server** owns the card's page tables, so it does the work: `RM_CMD_VA_RESERVE`, `RM_CMD_VA_FREE`,
+  `RM_CMD_MEM_MAP` and `RM_CMD_MEM_UNMAP`, offered as the `FW_RM_CAP_VMM` capability. It refuses overlapping maps,
+  unmaps that cut a mapping, and freeing memory or addresses still mapped, and gives back what a job left mapped when
+  it ends.
+
+Needs firmware server 1.5.0 or later (driver kit 0.2.5). With an older server, `tinycudart_vmm_supported()` is 0 and
+engines take their path without VMM. The protocol version is unchanged, so older clients work with the new server.
+Card test: `make build/shim/vmm_card` in `vendor/macuda/cuda-shim` (reserve, map, alias, host memory, grow, shrink, cleanup).
+
 ### New switches
 
 | Variable | Effect |
@@ -136,6 +154,7 @@ mapping fails with a message saying the server needs updating.
 | `TINYCUDART_GRAPH_NODES=1` | List the non-launch nodes of each captured graph |
 | `TINYCUDART_DEVICES=sock,sock` | List the CUDA devices by firmware-server socket. One card may appear twice, as two jobs |
 | `TINYCUDART_DEVICE_MIB=N` | Cap the memory each device reports |
+| `TINYCUDART_VMM=0` | Report no virtual memory management, so engines take their path without it |
 
 ## Install
 

@@ -242,10 +242,10 @@ static ctx_t *ensure_ctx(int ord){
   }
   register_lent_kernels(c->dev);
   if (!atomic_load(&g_any_init)) {
-    fprintf(stderr,"[tinycudart] libtinynv build %s\n", tinynv_build_id());  // a stale binary announces itself (B's 4892427)
+    TINYNV_INFO("[tinycudart] libtinynv build %s\n", tinynv_build_id());  // a stale binary announces itself (B's 4892427); TINYNV_DEBUG=1
     atexit(stats_dump);   // always: the flushed-sync count below prints whenever it is non-zero; the rest only with TINYCUDART_STATS=1
   }
-  if (ord > 0 || g_managed) fprintf(stderr,"[tinycudart] CUDA%d attached%s%s\n", ord, sock ? " on " : "", sock ? sock : "");
+  if (ord > 0 || g_managed) TINYNV_INFO("[tinycudart] CUDA%d attached%s%s\n", ord, sock ? " on " : "", sock ? sock : "");
   if (t0) g_prof_ensure_ns += tinycudart_now_ns() - t0;
   atomic_store(&g_any_init, 1);
   atomic_store_explicit(&c->init, 1, memory_order_release);

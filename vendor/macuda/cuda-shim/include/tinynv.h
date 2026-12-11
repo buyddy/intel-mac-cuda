@@ -117,6 +117,21 @@ tinynv_status_t tinynv_host_free_mapped(tinynv_device_t, void* handle);
 tinynv_status_t tinynv_host_map_on(tinynv_device_t owner, void *handle, tinynv_device_t other, tinynv_devptr_t *dev,
                                    void **other_handle);
 
+// Virtual memory management, CUDA's cuMem* model: an address range is reserved with nothing behind it, physical memory
+// (video memory, or host memory with host != 0) is made separately, and pieces of it are mapped at addresses of a
+// reservation and unmapped again - a buffer that grows and shrinks at a fixed address, and memory that moves between
+// the card and the host under the same address. Needs a firmware server with FW_RM_CAP_VMM; tinynv_vmm_supported says
+// whether this card has one (0 on the null device). Sizes, offsets and addresses are multiples of 4 KiB; 2 MiB pieces
+// keep the page tables shallow. Physical memory is not zeroed (as tinynv_malloc's is not). destroy and unreserve are
+// refused while anything of theirs is mapped; unmap waits for the engine to go idle first, as tinynv_free does.
+int tinynv_vmm_supported(tinynv_device_t);
+tinynv_status_t tinynv_vmm_reserve(tinynv_device_t, size_t size, size_t align, tinynv_devptr_t *va);
+tinynv_status_t tinynv_vmm_unreserve(tinynv_device_t, tinynv_devptr_t va);
+tinynv_status_t tinynv_vmm_create(tinynv_device_t, size_t size, int host, void **handle);
+tinynv_status_t tinynv_vmm_destroy(tinynv_device_t, void *handle);
+tinynv_status_t tinynv_vmm_map(tinynv_device_t, tinynv_devptr_t va, size_t size, void *handle, size_t offset);
+tinynv_status_t tinynv_vmm_unmap(tinynv_device_t, tinynv_devptr_t va, size_t size);
+
 // streams / events / launch
 tinynv_status_t tinynv_stream_create(tinynv_device_t, tinynv_stream_t* out);
 tinynv_status_t tinynv_stream_destroy(tinynv_stream_t);

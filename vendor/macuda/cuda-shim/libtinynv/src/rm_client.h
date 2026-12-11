@@ -48,6 +48,20 @@ void tinynv_rm_sysmem_free(tinynv_rm_client_t *c, tinynv_vmap_t *m);
 int tinynv_rm_sysmem_export(tinynv_rm_client_t *c, const tinynv_vmap_t *m, int *fd_out);
 int tinynv_rm_sysmem_import(tinynv_rm_client_t *c, int fd, uint64_t size, int uncached, tinynv_vmap_t *out);
 
+/* Virtual memory management (FW_RM_CAP_VMM): an address range reserved with nothing behind it, and physical memory
+ * from tinynv_rm_vram_alloc / tinynv_rm_sysmem_alloc with map_va = 0 mapped into it and out again. The server refuses
+ * to free a handle or a reservation while anything of it is mapped. mem_unmap returns once the MMU invalidate is done;
+ * the caller makes sure no work still uses the range. */
+int tinynv_rm_has_vmm(const tinynv_rm_client_t *c);
+int tinynv_rm_va_reserve(tinynv_rm_client_t *c, uint64_t size, uint64_t align, uint64_t *va_out, uint64_t *size_out);
+int tinynv_rm_va_free(tinynv_rm_client_t *c, uint64_t va);
+int tinynv_rm_mem_map(tinynv_rm_client_t *c, uint64_t va, uint64_t size, const tinynv_vmap_t *m, uint64_t offset,
+                      int uncached);
+int tinynv_rm_mem_unmap(tinynv_rm_client_t *c, uint64_t va, uint64_t size);
+/* Free a handle made for mem_map. Unlike tinynv_rm_free_buffer it reports the server's answer: refused (nonzero, the
+ * handle untouched and still valid) while any of it is mapped. A lost connection counts as freed (the server cleaned up). */
+int tinynv_rm_vmm_free(tinynv_rm_client_t *c, tinynv_vmap_t *m);
+
 /* Unified buffer allocation matching tinynv_mm_alloc_buffer semantics. */
 int tinynv_rm_alloc_buffer(tinynv_rm_client_t *c, uint64_t size, int host, int cpu_access,
                            int uncached, int force_devmem, int zero, tinynv_vmap_t *out);

@@ -24,6 +24,21 @@ typedef struct {
   int           imported;   /* RM_CMD_SYSMEM_IMPORT: another card's buffer, not counted in sysmem_used */
 } fw_res_alloc_t;
 
+/* RM_CMD_VA_RESERVE: an address range with nothing behind it until RM_CMD_MEM_MAP puts memory there. */
+typedef struct {
+  uint64_t va;
+  uint64_t size;
+  uint32_t nmaps;   /* live mappings inside it: VA_FREE waits for none */
+} fw_va_resv_t;
+
+/* RM_CMD_MEM_MAP: part of a VRAM or sysmem handle at an address of a reservation. */
+typedef struct {
+  uint64_t va;
+  uint64_t size;
+  uint64_t handle;
+  int      sysmem;
+} fw_mem_map_t;
+
 typedef struct {
   uint32_t      channel;
   uint32_t      object;
@@ -62,7 +77,13 @@ typedef struct {
   fw_res_alloc_t *sysmem_allocs;
   size_t          nsysmem_allocs;
   size_t          cap_sysmem_allocs;
-  uint64_t        vram_limit;       /* zero means global allocator capacity */
+  fw_va_resv_t   *va_resvs;         /* RM_CMD_VA_RESERVE ranges */
+  size_t          nva_resvs;
+  size_t          cap_va_resvs;
+  fw_mem_map_t   *mem_maps;         /* RM_CMD_MEM_MAP mappings */
+  size_t          nmem_maps;
+  size_t          cap_mem_maps;
+  uint64_t        vram_limit;      /* zero means global allocator capacity */
   uint64_t        bar_limit;
   uint64_t        vram_used;
   uint64_t        bar_used;

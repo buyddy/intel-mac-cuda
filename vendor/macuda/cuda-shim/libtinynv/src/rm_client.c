@@ -469,6 +469,70 @@ void tinynv_rm_sysmem_free(tinynv_rm_client_t *c, tinynv_vmap_t *m) {
   memset(m, 0, sizeof(*m));
 }
 
+int tinynv_rm_has_vmm(const tinynv_rm_client_t *c) {
+  return c && c->has_hello && (c->info.caps_mask & FW_RM_CAP_VMM) != 0;
+}
+
+static int need_vmm(const tinynv_rm_client_t *c) {
+  if (!c) return tinynv_fail("rm_client: NULL client");
+  if (!tinynv_rm_has_vmm(c))
+    return tinynv_fail("rm_client: this tinygpu-fw-server has no virtual memory management (no FW_RM_CAP_VMM); "
+                       "install a newer one");
+  return 0;
+}
+
+int tinynv_rm_va_reserve(tinynv_rm_client_t *c, uint64_t size, uint64_t align, uint64_t *va_out, uint64_t *size_out) {
+  if (need_vmm(c)) return -1;
+  if (!va_out || !size) return tinynv_fail("rm_client: invalid VA reservation arguments");
+  *va_out = 0;
+  fw_rm_resp_t resp;
+  if (rm_rpc(c, RM_CMD_VA_RESERVE, 0, size, align, 0, NULL, 0, &resp, NULL, 0, NULL)) return -1;
+  *va_out = resp.r0;
+  if (size_out) *size_out = resp.r1;
+  return 0;
+}
+
+int tinynv_rm_va_free(tinynv_rm_client_t *c, uint64_t va) {
+  if (need_vmm(c)) return -1;
+  fw_rm_resp_t resp;
+  return rm_rpc(c, RM_CMD_VA_FREE, 0, va, 0, 0, NULL, 0, &resp, NULL, 0, NULL);
+}
+
+int tinynv_rm_mem_map(tinynv_rm_client_t *c, uint64_t va, uint64_t size, const tinynv_vmap_t *m, uint64_t offset,
+                      int uncached) {
+  if (need_vmm(c)) return -1;
+  if (!m || !m->rm_handle || m->va) return tinynv_fail("rm_client: mem_map needs a handle allocated without an address");
+  fw_rm_mem_map_req_t req = {
+      .va = va,
+      .size = size,
+      .handle = m->rm_handle,
+      .offset = offset,
+      .flags = (m->in_sysmem ? FW_RM_MEM_MAP_SYSMEM : 0u) | (uncached ? FW_RM_MEM_MAP_UNCACHED : 0u),
+  };
+  fw_rm_resp_t resp;
+  return rm_rpc(c, RM_CMD_MEM_MAP, 0, 0, 0, 0, &req, (uint32_t)sizeof(req), &resp, NULL, 0, NULL);
+}
+
+int tinynv_rm_mem_unmap(tinynv_rm_client_t *c, uint64_t va, uint64_t size) {
+  if (need_vmm(c)) return -1;
+  fw_rm_resp_t resp;
+  return rm_rpc(c, RM_CMD_MEM_UNMAP, 0, va, size, 0, NULL, 0, &resp, NULL, 0, NULL);
+}
+
+int tinynv_rm_vmm_free(tinynv_rm_client_t *c, tinynv_vmap_t *m) {
+  if (!c || !m) return tinynv_fail("rm_client: invalid vmm free arguments");
+  if (c->fd >= 0 && !c->broken && m->rm_handle) {
+    fw_rm_resp_t resp;
+    if (rm_rpc(c, m->in_sysmem ? RM_CMD_SYSMEM_FREE : RM_CMD_VRAM_FREE, 0, m->rm_handle, 0, 0, NULL, 0, &resp, NULL, 0,
+               NULL) &&
+        !c->broken)
+      return -1;
+  }
+  if (m->in_sysmem && m->dma.va && m->dma.va != MAP_FAILED && m->dma.size > 0) munmap(m->dma.va, m->dma.size);
+  memset(m, 0, sizeof(*m));
+  return 0;
+}
+
 int tinynv_rm_alloc_buffer(tinynv_rm_client_t *c, uint64_t size, int host, int cpu_access,
                            int uncached, int force_devmem, int zero, tinynv_vmap_t *out) {
   if (!c || !out) return tinynv_fail("rm_client: invalid alloc_buffer arguments");
