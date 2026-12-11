@@ -458,7 +458,16 @@ cudaError_t cudaLaunch(const void* func){
 typedef struct { uint64_t va, size; int dev; } devrange_t;
 static devrange_t *g_devr; static size_t g_ndevr, g_devr_cap;
 static pthread_mutex_t g_devr_lock = PTHREAD_MUTEX_INITIALIZER;
+int tinycudart_host_mapped(const void *p);
 static void devrange_add(uint64_t va, uint64_t size) {
+  // the window reservation keeps host memory off the card's addresses; one that is host memory too means it did not
+  // (a mapping made before the driver loaded): copies and pointer checks there can pick the wrong side
+  if (tinycudart_host_mapped((const void *)(uintptr_t)va)) {
+    static int told;
+    if (told++ < 8)
+      fprintf(stderr, "[tinycudart] WARNING: device range %#llx+%#llx is also host memory in this process: a copy or "
+                      "pointer check there can take one for the other\n", (unsigned long long)va, (unsigned long long)size);
+  }
   pthread_mutex_lock(&g_devr_lock);
   if (g_ndevr == g_devr_cap) {
     size_t c = g_devr_cap ? g_devr_cap * 2 : 256;
@@ -508,6 +517,8 @@ size_t tinycudart_device_room(const void *p) {
   return room;
 }
 // A live mapping in this process's own address space: host memory, whatever allocated it (malloc, mmap, a file).
+// A mapping without access is not: the card's address window is reserved that way (tinynv_reserve_gpu_window), and
+// counting it would call every device address in it host memory.
 int tinycudart_host_mapped(const void *p) {
   mach_vm_address_t a = (mach_vm_address_t)(uintptr_t)p;
   mach_vm_size_t sz = 0;
@@ -516,7 +527,7 @@ int tinycudart_host_mapped(const void *p) {
   mach_port_t obj = MACH_PORT_NULL;
   kern_return_t kr = mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
   if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-  return kr == KERN_SUCCESS && a <= (mach_vm_address_t)(uintptr_t)p;
+  return kr == KERN_SUCCESS && a <= (mach_vm_address_t)(uintptr_t)p && info.protection != VM_PROT_NONE;
 }
 cudaError_t cudaMalloc(void** p, size_t sz){ { extern void tinycudart_capture_note(const char*); tinycudart_capture_note("cudaMalloc"); } ensure_init(); if (!g_dev) { *p=NULL; return g_lasterr=cudaErrorNoDevice; } tinynv_devptr_t d=0; tinynv_status_t s=tinynv_malloc(g_dev,sz,&d); *p=(void*)d;
   if (s==TINYNV_OK && d) devrange_add((uint64_t)d, sz ? sz : 1);

@@ -669,7 +669,7 @@ int fw_session_begin(fw_core_t *core, uint32_t session_seq, fw_session_t *s) {
     if (per_client > FW_BAR_CHANNEL_RESERVE) s->bar_limit = per_client - FW_BAR_CHANNEL_RESERVE;
   }
 
-  s->va = tinynv_tlsf_new(1ull << 44, 0x1000000000ull);
+  s->va = tinynv_tlsf_new(TINYNV_GPU_VA_SIZE, TINYNV_GPU_VA_BASE);
   if (!s->va) return -ENOMEM;
 
   s->root_pd = tinynv_mm_palloc(&core->gpu.mm, 0x1000, 0x1000, 1, TINYNV_REGION_PTABLE);

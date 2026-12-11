@@ -481,6 +481,7 @@ __attribute__((constructor)) static void init_slot_locks(void) {
 // (TINYNV_FW_SERVER / TINYNV_SOCKET / TINYNV_FW_SOCK), or sysfs on Linux (TINYNV_PCI) - and the null device when none
 // is named. Under g_lock. A slot whose open failed stays the null device, as slot 0 always did.
 static tinynv_status_t open_slot(struct tinynv_device *d, int index, const char *socket_path) {
+  tinynv_reserve_gpu_window();   // (normally done at load: before any device memory exists)
   memset(d, 0, sizeof(*d));
   pthread_mutex_init(&d->lock, NULL);
   d->index = index;
@@ -1135,6 +1136,56 @@ static void keepalive_launch(tinynv_stream_t s) {
     d->exec.keepalive = 0;
   }
 }
+
+// ---- the card's address window, reserved in this process (tinynv.h TINYNV_GPU_VA_BASE) ----
+// Every free gap of the window gets a mapping with no access and no memory behind it (16 TiB of address space costs
+// nothing), so mmap / malloc never place host memory at an address the card also uses. Mappings already in the window
+// stay (made before this ran, e.g. by a host that loaded the library late): their bytes are named in a warning, since a
+// pointer into them can still be taken for a device one. tinycudart_host_mapped treats the reservation as unmapped.
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+static uint64_t g_win_reserved, g_win_taken;
+static void reserve_gpu_window_once(void) {
+  if (getenv("TINYNV_GPU_WINDOW_RESERVE") && !strcmp(getenv("TINYNV_GPU_WINDOW_RESERVE"), "0")) return;  // off (diagnosis)
+  const uint64_t lo = TINYNV_GPU_VA_BASE, hi = TINYNV_GPU_VA_BASE + TINYNV_GPU_VA_SIZE;
+  uint64_t a = lo;
+  for (int guard = 0; a < hi && guard < 100000; guard++) {
+    mach_vm_address_t r = a;
+    mach_vm_size_t sz = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &r, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    const uint64_t gap_end = kr == KERN_SUCCESS && r < hi ? (uint64_t)r : hi;  // the next mapping at or above a
+    if (gap_end > a) {
+      mach_vm_address_t x = a;
+      kern_return_t k = mach_vm_map(mach_task_self(), &x, gap_end - a, 0, VM_FLAGS_FIXED, MACH_PORT_NULL, 0, FALSE,
+                                    VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE);
+      if (k == KERN_SUCCESS) g_win_reserved += gap_end - a;
+      else if (k == KERN_NO_SPACE) continue;  // another thread mapped into the gap meanwhile: look again from a
+      else { fprintf(stderr, "[tinynv] WARNING: reserving the card's address window at %#llx (%.1f GB) failed (kr=%d)\n",
+                     (unsigned long long)a, (gap_end - a) / 1e9, k); }
+    }
+    if (kr != KERN_SUCCESS || r >= hi) break;
+    const uint64_t end = (uint64_t)r + sz;
+    g_win_taken += (end < hi ? end : hi) - (uint64_t)r;   // a mapping that was there first
+    a = end;
+  }
+  if (g_win_taken)
+    fprintf(stderr, "[tinynv] WARNING: %.2f GB of host memory was mapped inside the card's address window [%#llx, %#llx) "
+            "before the driver loaded: a pointer into it can be taken for a device address\n", g_win_taken / 1e9,
+            (unsigned long long)lo, (unsigned long long)hi);
+  TINYNV_INFO("[tinynv] card address window [%#llx, %#llx) reserved in host memory (%.1f TiB, no memory behind it)\n",
+              (unsigned long long)lo, (unsigned long long)hi, g_win_reserved / 1099511627776.0);
+}
+#else
+static void reserve_gpu_window_once(void) {}  // (Linux: the host maps top-down from 128 TB, far above the window)
+#endif
+static pthread_once_t g_win_once = PTHREAD_ONCE_INIT;
+void tinynv_reserve_gpu_window(void) { pthread_once(&g_win_once, reserve_gpu_window_once); }
+__attribute__((constructor)) static void reserve_gpu_window_at_load(void) { tinynv_reserve_gpu_window(); }
 
 int tinynv_debug(void) {
   static int on = -1;

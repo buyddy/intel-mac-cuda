@@ -176,6 +176,16 @@ typedef struct tinynv_graph *tinynv_graph_t;
 // Off (the default), only what went wrong is: errors, refusals, stall reports, faults.
 int tinynv_debug(void);
 #define TINYNV_INFO(...) do { if (tinynv_debug()) fprintf(stderr, __VA_ARGS__); } while (0)
+// The card's virtual addresses: every allocation (this driver's own and a firmware server session's) lies in
+// [TINYNV_GPU_VA_BASE, TINYNV_GPU_VA_BASE + TINYNV_GPU_VA_SIZE). The same numbers are ordinary addresses in this process,
+// and macOS hands them out once a process maps more than ~60 GB (a 20 GB table copy, model files, pinned pools), so
+// a pointer's value alone could not tell a GPU address from a host one: cudaPointerGetAttributes called a KV range on
+// the card "host" and a CPU memcpy wrote to it (QEngine's archive restore, SIGSEGV), and cudaMemcpyDefault can take a
+// host buffer for the card's. tinynv_reserve_gpu_window reserves the window in this process (no access, no memory) so
+// the host never maps there; it runs when the library loads and again from the open paths (once).
+#define TINYNV_GPU_VA_BASE 0x1000000000ull
+#define TINYNV_GPU_VA_SIZE (1ull << 44)
+void tinynv_reserve_gpu_window(void);
 tinynv_status_t tinynv_graph_begin(tinynv_stream_t);
 // begin with the caller's estimate of the recording's size in bytes (0: the driver guesses from earlier recordings).
 // Recordings share one arena (TINYNV_GRAPH_ARENA_MB); one that finds no room evicts the least recently replayed.

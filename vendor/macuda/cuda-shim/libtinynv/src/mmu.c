@@ -231,7 +231,7 @@ int tinynv_mm_init(tinynv_mm_t *mm, tinynv_dev_t *dev) {
     mm->pte_cnt[from_root] = 1u << (next - shifts[i]);
   }
   mm->va_base = 0;
-  if (!(mm->va = tinynv_tlsf_new(1ull << 44, 0x1000000000ull))) return tinynv_fail("out of memory for the address space");
+  if (!(mm->va = tinynv_tlsf_new(TINYNV_GPU_VA_SIZE, TINYNV_GPU_VA_BASE))) return tinynv_fail("out of memory for the address space");
 
   // the root of the page tables is the first thing allocated, and it must start zeroed or the firmware walks garbage
   mm->root_page_table = tinynv_mm_palloc(mm, PAGE, PAGE, 1, TINYNV_REGION_BOOT);
