@@ -206,4 +206,4 @@ NVIDIA firmware and the CUDA Toolkit are obtained separately under their respect
 
 ## Development tools
 
-Developed with AI-assisted coding and debugging using OpenAI Codex, Anthropic Claude, and Google Gemini (in Google Antigravity).
+Developed with AI-assisted coding and debugging using OpenAI Codex, Anthropic Claude, and Google Antigravity (with the Gemini model).
