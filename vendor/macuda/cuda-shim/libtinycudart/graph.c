@@ -55,6 +55,8 @@ struct CUgraphExec_st {
   size_t fl, ll;      // the first and the last launch; nodes before fl run ahead of a resident token, nodes after ll behind it
   int eligible;       // everything between them can be part of one chain (see shape())
   size_t zero_need;   // the largest zero-fill between them, served as a copy from g_zero
+  uint64_t rec_bytes; // what its recording should take of the driver's arena (an upper estimate, see shape())
+  unsigned long retry_at;   // a refusal for want of room is retried at this launch count (0: refused for good)
 };
 
 // MORE THAN ONE STREAM (2026-12-07). CUDA lets a capture spread: a stream that waits on an event recorded on a
@@ -87,6 +89,7 @@ static pthread_mutex_t cap_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int cap_count;   // active captures: zero on the hot path costs one load
 static _Thread_local capture_t *t_hit;
 static unsigned long g_captures, g_graph_launches, g_nodes_replayed, g_nodes_recorded, g_resident_replays, g_resident_records;
+static unsigned long g_rerecords, g_refused_msgs;   // tokens recorded again after an eviction; refusals reported
 
 static tinynv_stream_t nvs_of(cudaStream_t s) { return (uintptr_t)s > 2 ? (tinynv_stream_t)s : tinycudart_default_stream(); }
 static cudaError_t E(cudaError_t e) { tinycudart_set_error(e); return e; }
@@ -301,13 +304,13 @@ cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t *pGraph) {
   { size_t launches = 0, copies = 0, fills = 0, strided = 0;
     for (size_t i = 0; i < g->n; i++)
       switch (g->nodes[i].kind) { case 0: launches++; break; case 1: copies++; break; case 2: fills++; break; default: strided++; }
-    fprintf(stderr, "[tinycudart] graphs: capture %lu holds %zu launches, %zu copies, %zu fills, %zu strided copies (%d other stream%s joined); first:",
+    TINYNV_INFO("[tinycudart] graphs: capture %lu holds %zu launches, %zu copies, %zu fills, %zu strided copies (%d other stream%s joined); first:",
             g_captures, launches, copies, fills, strided, joined, joined == 1 ? "" : "s");
     size_t shown = 0;
-    for (size_t i = 0; i < g->n && shown < 3; i++) if (g->nodes[i].kind == 0) { fprintf(stderr, " %s", g->nodes[i].name); shown++; }
-    fprintf(stderr, " ... last:");
-    for (size_t i = g->n, shown2 = 0; i-- > 0 && shown2 < 3; ) if (g->nodes[i].kind == 0) { fprintf(stderr, " %s", g->nodes[i].name); shown2++; }
-    fprintf(stderr, "\n");
+    for (size_t i = 0; i < g->n && shown < 3; i++) if (g->nodes[i].kind == 0) { TINYNV_INFO(" %s", g->nodes[i].name); shown++; }
+    TINYNV_INFO(" ... last:");
+    for (size_t i = g->n, shown2 = 0; i-- > 0 && shown2 < 3; ) if (g->nodes[i].kind == 0) { TINYNV_INFO(" %s", g->nodes[i].name); shown2++; }
+    TINYNV_INFO("\n");
     // TINYCUDART_GRAPH_NODES=1: every node that is not a launch, with its place among the launches - what decides
     // whether the driver can keep the token resident (copies and fills must all come first)
     static int dump = -1;
@@ -355,6 +358,15 @@ static void shape(struct CUgraphExec_st *e) {
     if (nd->kind == 2 && nd->value == 0) { if (nd->n > e->zero_need) e->zero_need = nd->n; continue; }
     if (nd->kind == 1 && nd->mkind == cudaMemcpyDeviceToDevice) continue;
     e->eligible = 0;
+  }
+  // The recording's size, from above: per launch a 512-byte descriptor and its constant bank (the parameters after the
+  // kernel's parameter base, at most 0x200 on the cards supported; 896 bytes at least, 256-aligned). A copy or a fill
+  // between the launches is a launch of the copy kernel.
+  e->rec_bytes = 0;
+  for (size_t i = e->fl; any && i <= e->ll; i++) {
+    size_t cb = 0x200 + (e->nodes[i].kind == 0 ? e->nodes[i].plen : 64);
+    if (cb < 896) cb = 896;
+    e->rec_bytes += 512 + ((cb + 255) & ~(size_t)255);
   }
 }
 // One per card: a token copies its zeroes from memory on its own card.
@@ -449,6 +461,10 @@ cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
   if (!e) return E(cudaErrorInvalidValue);
   tinynv_stream_t nvs = nvs_of(s);
   cudaError_t r;
+  // its recording's range went to another token (the driver's arena was full): record it again on this replay
+  if (e->drv && tinynv_graph_evicted(e->drv)) { drop_resident(e); g_rerecords++; }
+  // a refusal for want of room is not for good: the token tries again later, when other tokens may have let go
+  if (e->drv_refused && e->retry_at && e->launched >= e->retry_at) { e->drv_refused = 0; e->retry_at = 0; }
   if (e->drv) {   // a resident token: the copies ahead of it, the token as one batch, the copies behind it
     if ((r = run_range(e, 0, e->fl, s, nvs, 0)) != cudaSuccess) return r;
     tinynv_status_t st = tinynv_graph_launch(nvs, e->drv);
@@ -465,17 +481,20 @@ cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
     if ((r = run_range(e, 0, e->n, s, nvs, 0)) != cudaSuccess) return r;
   } else {
     if ((r = run_range(e, 0, e->fl, s, nvs, 0)) != cudaSuccess) return r;
-    tinynv_status_t st = tinynv_graph_begin(nvs);
+    tinynv_status_t st = tinynv_graph_begin_hint(nvs, e->rec_bytes);
     if (st != TINYNV_OK) {
       e->drv_refused = 1;
-      if (st != TINYNV_ERR_UNSUPPORTED) fprintf(stderr, "[tinycudart] the token will not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
+      if (st != TINYNV_ERR_UNSUPPORTED) e->retry_at = e->launched + 256;
+      if (st != TINYNV_ERR_UNSUPPORTED && g_refused_msgs++ < 20)
+        fprintf(stderr, "[tinycudart] the token will not be kept resident for now (%s); replaying launch by launch%s\n", tinynv_last_error(),
+                g_refused_msgs == 20 ? " (further refusals not reported)" : "");
       if ((r = run_range(e, e->fl, e->n, s, nvs, 0)) != cudaSuccess) return r;
     } else {
       if ((r = run_range(e, e->fl, e->ll + 1, s, nvs, 1)) != cudaSuccess) return r;   // recorded, not run
       st = tinynv_graph_end(nvs, &e->drv);
       if (st != TINYNV_OK || !e->drv) {
         // the recorded launches did not run: run them now, and never record this one again
-        e->drv = NULL; e->drv_refused = 1;
+        e->drv = NULL; e->drv_refused = 1; e->retry_at = e->launched + 256;
         fprintf(stderr, "[tinycudart] the token could not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
         if ((r = run_range(e, e->fl, e->ll + 1, s, nvs, 0)) != cudaSuccess) return r;
       } else { e->drv_on = nvs; g_resident_records++; }
@@ -503,8 +522,10 @@ void tinycudart_graph_stats(void) {
   for (int i = 0; i < CAPTURE_UNRECORDED && g_unrec[i].what; i++)
     fprintf(stderr, "[tinycudart] graphs: %lu call%s to %s happened DURING a capture and were not recorded - a replay is missing that work\n",
             g_unrec[i].n, g_unrec[i].n == 1 ? "" : "s", g_unrec[i].what);
-  fprintf(stderr, "[tinycudart] graphs: %lu captures recorded %lu nodes; %lu graph launches replayed %lu nodes (%.1f a launch); "
+  TINYNV_INFO("[tinycudart] graphs: %lu captures recorded %lu nodes; %lu graph launches replayed %lu nodes (%.1f a launch); "
                   "%lu tokens kept resident by the driver, %lu replays as one batch\n",
           g_captures, g_nodes_recorded, g_graph_launches, g_nodes_replayed,
           g_graph_launches ? (double)g_nodes_replayed / (double)g_graph_launches : 0.0, g_resident_records, g_resident_replays);
+  if (g_rerecords || g_refused_msgs)
+    TINYNV_INFO("[tinycudart] graphs: %lu tokens recorded again after the driver evicted them; %lu refusals\n", g_rerecords, g_refused_msgs);
 }

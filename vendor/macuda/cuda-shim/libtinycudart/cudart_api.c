@@ -221,7 +221,7 @@ static tinynv_status_t copy(tinynv_stream_t s, void *dst, const void *src, size_
   // null device, cc 0) falls through to the copy engine path below, so nothing changes there.
   static int d2dk = -1;
   if (d2dk < 0) { const char *e = getenv("TINYCUDART_D2D_KERNEL"); d2dk = !(e && *e == '0');
-    fprintf(stderr, d2dk ? "[tinycudart] device-to-device copies run as a kernel on the compute queue (the default; "
+    TINYNV_INFO(d2dk ? "[tinycudart] device-to-device copies run as a kernel on the compute queue (the default; "
                            "TINYCUDART_D2D_KERNEL=0 for the copy engine)\n"
                          : "[tinycudart] device-to-device copies stay on the copy engine (TINYCUDART_D2D_KERNEL=0)\n"); }
   if (d2dk && kind == cudaMemcpyDeviceToDevice && n) {

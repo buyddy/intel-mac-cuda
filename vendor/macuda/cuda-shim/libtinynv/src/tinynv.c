@@ -344,16 +344,16 @@ static int device_boot(tinynv_device_t d) {
     { const char *e = getenv("TINYNV_DOWNLOAD_VIA_COMPUTE");
       d->download_via_compute = e && *e && *e != '0';
       if (d->download_via_compute)
-        fprintf(stderr, "libtinynv: downloads are served by a caller's kernel on the compute engine (was asked for)%s\n",
+        TINYNV_INFO("libtinynv: downloads are served by a caller's kernel on the compute engine (was asked for)%s\n",
                 d->download_kernel ? "" : " - but NO KERNEL HAS BEEN REGISTERED, so the copy engine still serves them"); }
     { const char *e = getenv("TINYNV_SENSORS");
       if (e && *e == '0') {
         d->sensors_off = 1;
-        fprintf(stderr, "libtinynv: sensors are off (was asked for); tinynv-smi will have nothing to read\n");
+        TINYNV_INFO("libtinynv: sensors are off (was asked for); tinynv-smi will have nothing to read\n");
       } else {
-        fprintf(stderr, "libtinynv: sensors are on (tinygpu-fw-server, %s)\n", e ? "was asked for" : "the default");
+        TINYNV_INFO("libtinynv: sensors are on (tinygpu-fw-server, %s)\n", e ? "was asked for" : "the default");
       } }
-    fprintf(stderr, "libtinynv: CUDA%d connected to tinygpu-fw-server (%s, session %u, zero cold-boot)\n",
+    TINYNV_INFO("libtinynv: CUDA%d connected to tinygpu-fw-server (%s, session %u, zero cold-boot)\n",
             d->index, d->rm->info.chip_name, d->rm->info.session_seq);
     atomic_store_explicit(&d->ready, 1, memory_order_release);
     return 0;
@@ -428,7 +428,7 @@ static int device_boot(tinynv_device_t d) {
       // is a run where the knob is on and nothing happens, and would otherwise look exactly like a knob that did not
       // help. That distinction has cost this project three card runs today.
       if (d->download_via_compute)
-        fprintf(stderr, "libtinynv: downloads are served by a caller's kernel on the compute engine (was asked for)%s\n",
+        TINYNV_INFO("libtinynv: downloads are served by a caller's kernel on the compute engine (was asked for)%s\n",
                 d->download_kernel ? "" : " - but NO KERNEL HAS BEEN REGISTERED, so the copy engine still serves them"); }
 
     const char *e = getenv("TINYNV_SENSORS");
@@ -437,16 +437,16 @@ static int device_boot(tinynv_device_t d) {
                                            TINYNV_RUSD_POLL_CLOCK | TINYNV_RUSD_POLL_PERF, 1000))
         // Not fatal. A card that will not report its temperature is still a card that runs models, and refusing to
         // start over a thermometer would be the wrong trade.
-        fprintf(stderr, "libtinynv: sensors are not available on this card (%s); everything else is unaffected\n",
+        TINYNV_INFO("libtinynv: sensors are not available on this card (%s); everything else is unaffected\n",
                 tinynv_last_error());
       else
         // Naming what decided it, the way every other mode line does. A run started with no environment at all has to
         // be tellable from one whose harness is still exporting things - which is exactly the distinction that made a
         // knob-that-did-not-gate look like evidence about the feature it did not gate.
-        fprintf(stderr, "libtinynv: sensors are on (%s); tinynv-smi reads them without touching the card\n",
+        TINYNV_INFO("libtinynv: sensors are on (%s); tinynv-smi reads them without touching the card\n",
                 e ? "was asked for" : "the default");
     } else {
-      fprintf(stderr, "libtinynv: sensors are off (was asked for); tinynv-smi will have nothing to read\n");
+      TINYNV_INFO("libtinynv: sensors are off (was asked for); tinynv-smi will have nothing to read\n");
     }
   }
   atomic_store_explicit(&d->ready, 1, memory_order_release);
@@ -1100,7 +1100,7 @@ tinynv_status_t tinynv_set_keepalive_kernel(tinynv_device_t d, tinynv_kernel_t k
                        "and this one declares %d", info.num_params), TINYNV_ERR_INVALID;
   d->keepalive_kernel = k;
   if (d->exec.keepalive)
-    fprintf(stderr, "libtinynv: keep-alive on (was asked for): after every synchronisation a lent kernel keeps the compute "
+    TINYNV_INFO("libtinynv: keep-alive on (was asked for): after every synchronisation a lent kernel keeps the compute "
                     "engine scheduled until the next chain is handed over, %u us at most\n", d->exec.keepalive_us);
   return TINYNV_OK;
 }
@@ -1136,12 +1136,19 @@ static void keepalive_launch(tinynv_stream_t s) {
   }
 }
 
-tinynv_status_t tinynv_graph_begin(tinynv_stream_t s) {
+int tinynv_debug(void) {
+  static int on = -1;
+  if (on < 0) { const char *e = getenv("TINYNV_DEBUG"); on = e && *e && *e != '0'; }
+  return on;
+}
+tinynv_status_t tinynv_graph_begin_hint(tinynv_stream_t s, uint64_t bytes) {
   if (!ON_GPU(s)) return TINYNV_ERR_UNSUPPORTED;
   NEED_GPU(s);
-  int rc = WITH_DLOCK(s->dev, tinynv_exec_graph_begin(&s->dev->exec));
+  int rc = WITH_DLOCK(s->dev, tinynv_exec_graph_begin(&s->dev->exec, bytes));
   return rc == 1 ? TINYNV_ERR_UNSUPPORTED : rc ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
+tinynv_status_t tinynv_graph_begin(tinynv_stream_t s) { return tinynv_graph_begin_hint(s, 0); }
+int tinynv_graph_evicted(tinynv_graph_t g) { return tinynv_exec_graph_evicted((const tinynv_graph_rec_t *)g); }
 tinynv_status_t tinynv_graph_end(tinynv_stream_t s, tinynv_graph_t *out) {
   if (out) *out = NULL;
   if (!ON_GPU(s) || !out) return TINYNV_ERR_UNSUPPORTED;

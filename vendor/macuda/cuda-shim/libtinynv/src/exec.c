@@ -403,6 +403,18 @@ static int rd_desc_region(tinynv_exec_t *ex, const tinynv_exec_region_t *rg, uin
   return 0;
 }
 
+// The kernel each recent timeline value belongs to, so a stall report can name what the engine was running.
+#define LRING 16384
+static const char *g_lring_name[LRING];
+static uint64_t g_lring_at[LRING];
+static void lring_report(uint64_t done, uint64_t lo, uint64_t hi) {
+  if (hi < lo) return;
+  if (hi - lo > 160) hi = lo + 160;
+  fprintf(stderr, "tinynv: launches not yet reported done (the engine is at %llu), oldest first:\n", (unsigned long long)done);
+  for (uint64_t v = lo; v <= hi; v++)
+    if (g_lring_at[v % LRING] == v && g_lring_name[v % LRING])
+      fprintf(stderr, "tinynv:   %llu %s\n", (unsigned long long)v, g_lring_name[v % LRING]);
+}
 static void postmortem_desc(tinynv_exec_t *ex, uint64_t head_off) {
   int fault_have = ex->rm ? (ex->rm->last_fault.fault_have != 0) : (ex->g && ex->g->gsp.fault_have);
   uint64_t fault_va = ex->rm ? ex->rm->last_fault.fault_va : (ex->g ? ex->g->gsp.fault_va : 0);
@@ -860,6 +872,7 @@ int tinynv_exec_wait(tinynv_exec_t *ex, uint64_t value, double seconds) {
       }
       if (!shown) fprintf(stderr, "tinynv:   none - everything submitted has finished, so what is missing was never submitted\n");
       postmortem_desc(ex, pm_head);
+      lring_report(v, v + 1, value);
       return tinynv_fail("the engines did not reach %llu within %.1fs (compute is at %llu, copy at %llu): %s%s%s",
                          (unsigned long long)value, seconds, (unsigned long long)v, (unsigned long long)vcopy,
                          what, where, ring);
@@ -1782,49 +1795,117 @@ int tinynv_exec_flush(tinynv_exec_t *ex) {
 //
 // What a replay does not do is check that the caller's kernels still want what was recorded; that is the caller's
 // contract (CUDA's too), and ggml re-captures when a node's properties change.
-#define TINYNV_GRAPH_BYTES (16u << 20)
+#define TINYNV_GRAPH_BYTES (16u << 20)   // the arena's default size; also the most one recording can hold
 
-int tinynv_exec_graph_begin(tinynv_exec_t *ex) {
+// The arena, mapped at the first recording: video memory, uncached, so the engine reads what the copy engine and the
+// inline patches wrote and not a line it cached on the previous replay; and the host mirror recordings are built in.
+static int garena_ready(tinynv_exec_t *ex) {
+  if (ex->garena.size) return 0;
+  if (ex->garena.failed) return tinynv_fail("the recording arena could not be mapped earlier");
+  const char *e = getenv("TINYNV_GRAPH_ARENA_MB");
+  uint64_t mb = e && *e ? (uint64_t)atoi(e) : (uint64_t)(TINYNV_GRAPH_BYTES >> 20);
+  if (mb < 2) mb = 2;
+  uint64_t size = mb << 20;
+  if (exec_alloc_buf(ex, size, 0, 0, 1, 1, 0, &ex->garena.mem)) { ex->garena.failed = 1; return -1; }
+  if (exec_alloc_buf(ex, size, 1, 1, 1, 0, 0, &ex->garena.mirror)) {
+    exec_free_buf(ex, &ex->garena.mem);
+    ex->garena.failed = 1;
+    return -1;
+  }
+  ex->garena.size = size;
+  TINYNV_INFO("libtinynv: recordings share an arena of %llu MB of video memory and its host mirror (TINYNV_GRAPH_ARENA_MB)\n",
+          (unsigned long long)mb);
+  return 0;
+}
+
+// The largest free range of the arena between the live recordings (kept sorted by base).
+static uint64_t garena_gap(const tinynv_exec_t *ex, uint64_t *at) {
+  uint64_t best = 0, from = 0;
+  *at = 0;
+  for (int i = 0; i <= ex->glive_n; i++) {
+    uint64_t to = i < ex->glive_n ? ex->glive[i]->base : ex->garena.size;
+    if (to > from && to - from > best) { best = to - from; *at = from; }
+    if (i < ex->glive_n) from = ex->glive[i]->base + ex->glive[i]->size;
+  }
+  return best;
+}
+
+static void glive_remove(tinynv_exec_t *ex, tinynv_graph_rec_t *r) {
+  for (int i = 0; i < ex->glive_n; i++)
+    if (ex->glive[i] == r) {
+      memmove(&ex->glive[i], &ex->glive[i + 1], (size_t)(ex->glive_n - i - 1) * sizeof(ex->glive[0]));
+      ex->glive_n--;
+      ex->graph_live--;
+      return;
+    }
+}
+
+// Give the least recently replayed recording's range back. The engine may still be running its last replay: that one
+// is waited out first (its last chain's release), so the range is never written under work that reads it.
+static int glive_evict_lru(tinynv_exec_t *ex) {
+  if (!ex->glive_n) return tinynv_fail("no recording to evict");
+  int v = 0;
+  for (int i = 1; i < ex->glive_n; i++) if (ex->glive[i]->last_use < ex->glive[v]->last_use) v = i;
+  tinynv_graph_rec_t *r = ex->glive[v];
+  if (r->last_at && tinynv_exec_wait(ex, r->last_at, 30.0)) return -1;
+  glive_remove(ex, r);
+  r->evicted = 1;
+  ex->graph_evictions++;
+  return 0;
+}
+
+int tinynv_exec_graph_begin(tinynv_exec_t *ex, uint64_t hint) {
   if (!ex->graph_resident) return 1;
   if (!ex->tail_release || ex->no_chain_deps || ex->sync) return 1;   // the chain shape a recording relies on
   if (ex->rec) return tinynv_fail("a token is already being recorded");
   if (tinynv_exec_flush(ex)) return -1;   // the caller's launches built before the recording are handed over first
+  if (garena_ready(ex)) { ex->graph_refusals++; return -1; }
+  // the room to look for: the caller's estimate, else the largest recording so far with a margin (2 MB before any)
+  uint64_t want = hint ? hint : (ex->graph_big ? ex->graph_big + ex->graph_big / 4 + (64u << 10) : (2u << 20));
+  want = (want + 255) & ~255ull;
+  if (want > ex->garena.size)
+    { ex->graph_refusals++; return tinynv_fail("a recording of ~%llu KB does not fit the %llu MB arena (TINYNV_GRAPH_ARENA_MB)",
+                                               (unsigned long long)(want >> 10), (unsigned long long)(ex->garena.size >> 20)); }
+  uint64_t at = 0, gap;
+  for (;;) {
+    int over = ex->graph_max >= 0 && ex->glive_n >= ex->graph_max;
+    if (!over && ex->glive_n < (int)(sizeof(ex->glive) / sizeof(ex->glive[0])) && (gap = garena_gap(ex, &at)) >= want) break;
+    if (!ex->graph_evict) {
+      ex->graph_refusals++;
+      return over ? tinynv_fail("%d recordings are resident, the most TINYNV_GRAPH_RESIDENT_MAX allows", ex->glive_n)
+                  : tinynv_fail("no room for a recording of ~%llu KB in the arena and eviction is off (TINYNV_GRAPH_EVICT=0)",
+                                (unsigned long long)(want >> 10));
+    }
+    if (glive_evict_lru(ex)) { ex->graph_refusals++; return -1; }
+  }
   tinynv_graph_rec_t *r = calloc(1, sizeof(*r));
   if (!r) return tinynv_fail("out of memory for a recording");
-  r->size = TINYNV_GRAPH_BYTES;
-  if (ex->graph_pool_n) {
-    ex->graph_pool_n--;
-    r->mem = ex->graph_pool[ex->graph_pool_n].mem;
-    r->mirror = ex->graph_pool[ex->graph_pool_n].mirror;
-  } else {
-    // Mapped as the arena's descriptor region is: video memory, uncached, so the engine reads what the copy engine and
-    // the inline patches wrote and not a line it cached on the previous replay.
-    if (exec_alloc_buf(ex, r->size, 0, 0, 1, 1, 0, &r->mem)) { free(r); return -1; }
-    if (exec_alloc_buf(ex, r->size, 1, 1, 1, 0, 0, &r->mirror)) { exec_free_buf(ex, &r->mem); free(r); return -1; }
-  }
+  r->base = at;
+  r->size = gap;
+  r->va = ex->garena.mem.va + at;
+  r->host_va = ex->garena.mirror.va + at;
+  r->host = (uint8_t *)ex->garena.mirror.dma.va + at;
   ex->rec = r;
   return 0;
 }
 
 void tinynv_exec_graph_free(tinynv_exec_t *ex, tinynv_graph_rec_t *r) {
   if (!r) return;
-  if (r->sealed && r->launches && !ex->torn_down) tinynv_exec_idle(ex);   // the engine may still be reading it
-  if (!ex->torn_down) {
-    if (r->mem.size && r->mirror.size && ex->graph_pool_n < 4) {
-      ex->graph_pool[ex->graph_pool_n].mem = r->mem;
-      ex->graph_pool[ex->graph_pool_n].mirror = r->mirror;
-      ex->graph_pool_n++;
-    } else {
-      if (r->mem.size) exec_free_buf(ex, &r->mem);
-      if (r->mirror.size) exec_free_buf(ex, &r->mirror);
-    }
+  if (r->sealed && !r->evicted) {
+    // the engine may still be reading it: its last replay is waited out before the range can be handed out again
+    if (r->last_at && !ex->torn_down && !tinynv_exec_flush(ex)) tinynv_exec_wait(ex, r->last_at, 30.0);
+    glive_remove(ex, r);
   }
   free(r);
 }
 
+// Whether a recording's range went to another one: its caller records it again.
+int tinynv_exec_graph_evicted(const tinynv_graph_rec_t *r) { return r && r->evicted; }
+
 int tinynv_exec_graph_launch(tinynv_exec_t *ex, tinynv_graph_rec_t *r) {
   if (ex->rec) return tinynv_fail("a replay was asked for while a token is being recorded");
   if (!r || !r->sealed) return tinynv_fail("that recording was never sealed");
+  if (r->evicted) return tinynv_fail("that recording was evicted: record it again");
   if (tinynv_exec_flush(ex)) return -1;   // launches the caller built before this replay go first
   uint64_t at0 = ex->reserved + 1;
   if (at0 + (uint64_t)r->nchains > 0xffffffffull)
@@ -1880,6 +1961,8 @@ int tinynv_exec_graph_launch(tinynv_exec_t *ex, tinynv_graph_rec_t *r) {
   { PROF_START(ex); int bad = exec_poll_faults(ex); PROF_END(ex, PROF_POLL);
     if (bad) return tinynv_fail("gsp-rm reported a fault, logged above"); }
   r->launches++;
+  r->last_use = ++ex->graph_tick;
+  r->last_at = at0 + (uint64_t)r->nchains - 1;
   ex->graph_replays++;
   if (ex->profile) { ex->graph_last_at0 = at0; ex->graph_last_n = r->nchains < 64 ? r->nchains : 64; }
   return 0;
@@ -1896,12 +1979,20 @@ int tinynv_exec_graph_end(tinynv_exec_t *ex, tinynv_graph_rec_t **out) {
     return failed ? -1 : tinynv_fail("the recording holds no launches");
   }
   { tinynv_graph_chain_t *ch = &r->chains[r->nchains - 1];   // the last chain ends at the last descriptor
-    ch->tail_va = (uint64_t)(r->prev_host - (uint8_t *)r->mirror.dma.va) + r->mem.va;
+    ch->tail_va = (uint64_t)(r->prev_host - r->host) + r->va;
     ch->tail_qmd = r->prev_qmd; }
   // The descriptors cross the link once, by the copy engine; every replay reads them from video memory. The first
   // replay's batch acquires on this copy through batch_begin, which orders a compute batch after the copy queue.
-  if (tinynv_exec_copy(ex, r->mem.va, r->mirror.va, r->used)) { tinynv_exec_graph_free(ex, r); return -1; }
+  if (tinynv_exec_copy(ex, r->va, r->host_va, r->used)) { tinynv_exec_graph_free(ex, r); return -1; }
+  // sealed: it keeps only the range it used, and joins the live ones in base order
+  r->size = (r->used + 255) & ~255ull;
+  if (r->used > ex->graph_big) ex->graph_big = r->used;
+  { int i = ex->glive_n;
+    while (i > 0 && ex->glive[i - 1]->base > r->base) { ex->glive[i] = ex->glive[i - 1]; i--; }
+    ex->glive[i] = r;
+    ex->glive_n++; }
   r->sealed = 1;
+  ex->graph_live++;
   ex->graph_records++;
   *out = r;
   if (tinynv_exec_graph_launch(ex, r)) { *out = NULL; tinynv_exec_graph_free(ex, r); return -1; }
@@ -2256,7 +2347,7 @@ int tinynv_exec_load(tinynv_exec_t *ex, const tinynv_cubin_t *cb, const char *ke
   {
     uint64_t h = 1469598103934665603ULL;
     for (size_t i = 0; i < cb->len; i++) { h ^= cb->img[i]; h *= 1099511628211ULL; }
-    fprintf(stderr, "tinynv: IMAGE PLACED %s [%#llx, %#llx) text +%#llx, cubin %zu bytes fnv1a64 %016llx\n", kernel,
+    TINYNV_INFO("tinynv: IMAGE PLACED %s [%#llx, %#llx) text +%#llx, cubin %zu bytes fnv1a64 %016llx\n", kernel,
             (unsigned long long)out->mem.va, (unsigned long long)(out->mem.va + out->layout.len),
             (unsigned long long)out->layout.text_off, cb->len, (unsigned long long)h);
   }
@@ -2348,17 +2439,17 @@ static int rec_launch(tinynv_exec_t *ex, tinynv_exec_module_t *m, const tinynv_k
   uint64_t off = (r->used + 255) & ~255ull;
   if (off + need > r->size) {
     r->failed = 1;
-    return tinynv_fail("the recorded token does not fit its resident region (%llu MB, %u launches so far)",
-                       (unsigned long long)(r->size >> 20), r->n);
+    return tinynv_fail("the recorded token does not fit its range of the arena (%llu KB, %u launches so far)",
+                       (unsigned long long)(r->size >> 10), r->n);
   }
-  uint8_t *host = (uint8_t *)r->mirror.dma.va + off;
-  uint64_t qmd_va = r->mem.va + off;
+  uint8_t *host = r->host + off;
+  uint64_t qmd_va = r->va + off;
   tinynv_qmd_t q;
   if (build_qmd(ex, m, k, grid, block, dyn_smem, cbuf0_bytes, qmd_va, slot, &q)) { r->failed = 1; return -1; }
   tinynv_graph_chain_t *ch = r->nchains ? &r->chains[r->nchains - 1] : NULL;
   if (ch && ch->n >= (uint32_t)ex->chain_max) {
     // this chain is full: it ends at the previous descriptor and the next one starts here
-    ch->tail_va = r->used ? (uint64_t)(r->prev_host - (uint8_t *)r->mirror.dma.va) + r->mem.va : 0;
+    ch->tail_va = r->used ? (uint64_t)(r->prev_host - r->host) + r->va : 0;
     ch->tail_qmd = r->prev_qmd;
     ch = NULL;
   }
@@ -2467,6 +2558,7 @@ int tinynv_exec_run_inner(tinynv_exec_t *ex, tinynv_exec_module_t *m, const tiny
   // can be trusted, and waiting for the engine to go quiet is exactly what stops this kernel overlapping the next.
   uint64_t at = ex->reserved + 1;
   if (at > 0xffffffffull) return tinynv_fail("the timeline has run past 32 bits (%llu batches)", (unsigned long long)at);
+  g_lring_name[at % LRING] = k->name; g_lring_at[at % LRING] = at;   // for the stall report: which kernel had this value
   // Under TINYNV_TAIL_RELEASE the release is attached at the flush instead, to the last descriptor only. The value is
   // still reserved here, so nothing about how work is numbered changes - only how much of that numbering the engine is
   // asked to report. What is being measured is whether that report is what a launch costs.
@@ -2829,13 +2921,13 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     ex->qmd_invalidate = tinynv_exec_qmd_invalidate(i);
     // Named either way, with what decided it. The barrier line is the ordinary one now that "none" is the default;
     // the invalidates are still a measurement knob (dropping them produces wrong output) and say so loudly.
-    fprintf(stderr, "libtinynv: non-releasing descriptors end with %s barrier (%s); releasing ones keep the system-scope "
+    TINYNV_INFO("libtinynv: non-releasing descriptors end with %s barrier (%s); releasing ones keep the system-scope "
                     "barrier%s\n",
             ex->qmd_membar == TINYNV_QMD_MEMBAR_GPU ? "a gpu-scope" : ex->qmd_membar == TINYNV_QMD_MEMBAR_NONE ? "no" : "a system-scope",
             m && *m ? "TINYNV_QMD_MEMBAR was asked for" : "the default",
             ex->tail_release ? "" : " - and with TINYNV_TAIL_RELEASE=0 every descriptor releases, so the barrier knob changes nothing");
     if (ex->qmd_invalidate != TINYNV_QMD_INVALIDATE_ALL)
-      fprintf(stderr, "libtinynv: MEASUREMENT MODE: descriptors invalidate %s on entry (TINYNV_QMD_INVALIDATE=%s was asked "
+      TINYNV_INFO("libtinynv: MEASUREMENT MODE: descriptors invalidate %s on entry (TINYNV_QMD_INVALIDATE=%s was asked "
                       "for) - this produced a WRONG greedy text on 2026-09-19; a diagnostic, not a mode\n",
               ex->qmd_invalidate == TINYNV_QMD_INVALIDATE_CB0 ? "only constant bank 0" : "NOTHING", i && *i ? i : "(unset)"); }
   ex->download_sync_first = tinynv_exec_download_sync_first(getenv("TINYNV_DOWNLOAD_SYNC_FIRST"));
@@ -2843,7 +2935,7 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     ex->short_chain = tinynv_exec_short_chain(e);
     ex->hybrid_delivery = ex->short_chain != 0;
     if (ex->hybrid_delivery)
-      fprintf(stderr, "libtinynv: the first chain after a standstill carries %u launches and its descriptors ride in "
+      TINYNV_INFO("libtinynv: the first chain after a standstill carries %u launches and its descriptors ride in "
                       "the batch (was asked for)\n", ex->short_chain); }
 
   // Measured 2026-09-18 (TINYNV_DUMP_CMD, see the diagnostic near tinynv_exec's run()): a steady-state MoE decode
@@ -2862,16 +2954,16 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     // never off what anyone remembers exporting - and a run with an empty environment says "the default" so it can
     // be told from one whose harness is still exporting things.
     if (ex->delta_delivery)
-      fprintf(stderr, "libtinynv: AR_DESC delivery patches only what changed since the last lap (%s): runs of dwords, "
+      TINYNV_INFO("libtinynv: AR_DESC delivery patches only what changed since the last lap (%s): runs of dwords, "
                       "merged across gaps of up to %u bytes (%s), up to %u KB of pushbuffer a flush (%s)\n",
               "TINYNV_DELTA_DELIVERY was asked for",
               ex->delta_gap, g && *g ? "TINYNV_DELTA_GAP was asked for" : "the default",
               ex->delta_aggregate_max / 1024u, a && *a ? "TINYNV_DELTA_AGGREGATE_KB was asked for" : "the default");
     else
-      fprintf(stderr, "libtinynv: AR_DESC delivery is the full copy every flush (%s; TINYNV_DELTA_DELIVERY=1 patches only "
+      TINYNV_INFO("libtinynv: AR_DESC delivery is the full copy every flush (%s; TINYNV_DELTA_DELIVERY=1 patches only "
                       "what changed)\n", e && *e ? "TINYNV_DELTA_DELIVERY=0 was asked for" : "the default");
     if (ex->delta_rewind)
-      fprintf(stderr, "libtinynv: the descriptor region starts from the bottom at every standstill, so the delta is "
+      TINYNV_INFO("libtinynv: the descriptor region starts from the bottom at every standstill, so the delta is "
                       "a launch against its own previous token (%s)\n",
               r && *r ? "TINYNV_DELTA_REWIND was asked for" : "the default");
     else if (ex->delta_delivery)
@@ -2899,12 +2991,12 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     // day is a convention, not a coincidence.
     const char *mx = getenv("TINYNV_INLINE_MAX");
     ex->inline_max = tinynv_exec_inline_max(mx);
-    fprintf(stderr, "libtinynv: small host-to-device copies %s (%s)%s\n",
+    TINYNV_INFO("libtinynv: small host-to-device copies %s (%s)%s\n",
             ex->inline_upload ? "ride in the pushbuffer" : "go to the copy engine",
             e && *e ? "was asked for" : "the default",
             ex->inline_upload ? ", held until the next batch goes out" : "");
     if (ex->inline_upload)
-      fprintf(stderr, "libtinynv: up to %u bytes a copy ride that way (%s); larger ones go to the copy engine\n",
+      TINYNV_INFO("libtinynv: up to %u bytes a copy ride that way (%s); larger ones go to the copy engine\n",
               ex->inline_max, mx && *mx ? "TINYNV_INLINE_MAX was asked for" : "the default"); }
   // Where the second window of raw refill pairs opens. The first eight are always the start of a run, which is prefill;
   // 200 is comfortably inside a decode for any run long enough to matter, and a short run simply prints fewer.
@@ -2914,16 +3006,20 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
   ex->kprof = tinynv_exec_kernel_profile(getenv("TINYNV_KERNEL_PROFILE"));
   ex->ring_async = tinynv_exec_ring_async(getenv("TINYNV_RING_ASYNC"));
   ex->dtod_via_compute = tinynv_exec_dtod_via_compute(getenv("TINYNV_DTOD_VIA_COMPUTE"));
-  fprintf(stderr, "libtinynv: device-to-device copies are served by a caller's kernel on the compute queue (%s), so they join "
+  TINYNV_INFO("libtinynv: device-to-device copies are served by a caller's kernel on the compute queue (%s), so they join "
                   "the launch chain instead of handing it over%s\n",
           ex->dtod_via_compute ? "the default" : "TINYNV_DTOD_VIA_COMPUTE=0: back on the copy engine",
           ex->dtod_via_compute ? "" : " - NOT in effect");
   ex->graph_resident = tinynv_exec_graph_resident(getenv("TINYNV_GRAPH_RESIDENT"));
   { const char *e = getenv("TINYNV_GRAPH_PACE"); ex->graph_pace = e && *e && *e != '0'; }
+  { const char *e = getenv("TINYNV_GRAPH_RESIDENT_MAX"); ex->graph_max = e && *e ? atoi(e) : -1; ex->graph_live = 0; }
+  { const char *e = getenv("TINYNV_GRAPH_EVICT"); ex->graph_evict = !(e && *e == '0'); }
   if (ex->graph_resident)
-    fprintf(stderr, "libtinynv: recorded tokens are kept resident and run as one chain (TINYNV_GRAPH_RESIDENT was asked for)\n");
+    TINYNV_INFO("libtinynv: recorded tokens are kept resident and run as one chain (TINYNV_GRAPH_RESIDENT was asked for)\n");
+  if (ex->graph_resident && ex->graph_max >= 0)
+    TINYNV_INFO("libtinynv: at most %d recordings resident at once (TINYNV_GRAPH_RESIDENT_MAX)\n", ex->graph_max);
   if (ex->ring_async)
-    fprintf(stderr, "libtinynv: announcements are pipelined (TINYNV_RING_ASYNC was asked for): the fence read is sent with the "
+    TINYNV_INFO("libtinynv: announcements are pipelined (TINYNV_RING_ASYNC was asked for): the fence read is sent with the "
                     "batch and the doorbell rung sixteen launches into the next chain\n");
   ex->keepalive = tinynv_exec_keepalive(getenv("TINYNV_KEEPALIVE"));
   ex->keepalive_us = tinynv_exec_keepalive_us(getenv("TINYNV_KEEPALIVE_US"));
@@ -2940,29 +3036,29 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
   // when delivery is off and why. It used to be decided twice - set from the environment here, then cleared again
   // below with a message - and two places deciding one thing is how the reason and the value come apart.
   if (!ex->arena_dma && ex->arena_vram)
-    fprintf(stderr, "libtinynv: descriptors are written across the link, not delivered by the copy engine (%s)\n",
+    TINYNV_INFO("libtinynv: descriptors are written across the link, not delivered by the copy engine (%s)\n",
             why_dma);
   // One line, once, naming the path. Which of the two is running is the first thing to establish about a report of a
   // hang or a dropped card, and asking the reporter to remember what they exported is how that gets established wrong.
-  fprintf(stderr, "libtinynv: submitting %s (%s), chaining up to %d launches (%s)\n",
+  TINYNV_INFO("libtinynv: submitting %s (%s), chaining up to %d launches (%s)\n",
           ex->sync ? "synchronously, every batch waited on" : "asynchronously",
           why_sync, ex->chain_max,
           getenv("TINYNV_CHAIN_DEPTH") && *getenv("TINYNV_CHAIN_DEPTH") ? "TINYNV_CHAIN_DEPTH was asked for"
                                                                        : "the default");
-  fprintf(stderr, "libtinynv: the command arena is in %s\n",
+  TINYNV_INFO("libtinynv: the command arena is in %s\n",
           ex->arena_vram ? "video memory" : "host memory (TINYNV_ARENA_VRAM=0 was asked for)");
-  if (!ex->chain_prefetch) fprintf(stderr, "libtinynv: chain prefetch is off (TINYNV_CHAIN_PREFETCH=0)\n");
+  if (!ex->chain_prefetch) TINYNV_INFO("libtinynv: chain prefetch is off (TINYNV_CHAIN_PREFETCH=0)\n");
   // Named either way. Per chain is the default since 2026-09-19 (it is what keeps a token's descriptors identical to
   // the last token's for the delta path); per launch is the setting that can locate a stall inside a chain, so a run
   // that hangs is worth repeating with TINYNV_TAIL_RELEASE=0 before reading its wait-failure report.
   { const char *t = getenv("TINYNV_TAIL_RELEASE");
     if (ex->tail_release)
-      fprintf(stderr, "libtinynv: releasing once per chain (%s); a stall cannot be located inside a chain this way - "
+      TINYNV_INFO("libtinynv: releasing once per chain (%s); a stall cannot be located inside a chain this way - "
                       "TINYNV_TAIL_RELEASE=0 releases per launch\n", t && *t ? "TINYNV_TAIL_RELEASE was asked for" : "the default");
     else
-      fprintf(stderr, "libtinynv: releasing once per launch (TINYNV_TAIL_RELEASE=0 was asked for)\n"); }
+      TINYNV_INFO("libtinynv: releasing once per launch (TINYNV_TAIL_RELEASE=0 was asked for)\n"); }
   if (ex->no_chain_deps)
-    fprintf(stderr, "libtinynv: *** NOTHING ORDERS ONE KERNEL AGAINST THE NEXT (TINYNV_NO_CHAIN_DEPS) *** every\n"
+    TINYNV_INFO("libtinynv: *** NOTHING ORDERS ONE KERNEL AGAINST THE NEXT (TINYNV_NO_CHAIN_DEPS) *** every\n"
                     "libtinynv: descriptor is launched independently, so dependent kernels run side by side and any\n"
                     "libtinynv: result from this run is meaningless. It exists to time submission with nothing\n"
                     "libtinynv: waiting on anything. Do not use it to produce numbers anyone will act on.\n");
@@ -2977,7 +3073,7 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
   if (ex->kprof) {
     ex->kprof_on = ex->tail_release && !ex->no_chain_deps;
     if (!ex->kprof_on)
-      fprintf(stderr, "libtinynv: TINYNV_KERNEL_PROFILE needs chained descriptors releasing at the tail only (the default "
+      TINYNV_INFO("libtinynv: TINYNV_KERNEL_PROFILE needs chained descriptors releasing at the tail only (the default "
                       "TINYNV_TAIL_RELEASE, no TINYNV_NO_CHAIN_DEPS): not stamping\n");
     else {
       if (exec_alloc_buf(ex, (uint64_t)TINYNV_KPROF_SLOTS * 16, 1, 1, 1, 0, 1, &ex->kring)) return -1;
@@ -2986,7 +3082,7 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
       ex->kindex = malloc((size_t)TINYNV_KPROF_INDEX * sizeof(*ex->kindex));
       if (!ex->kslot || !ex->krow || !ex->kindex) return tinynv_fail("out of memory for the kernel profile");
       for (int i = 0; i < TINYNV_KPROF_INDEX; i++) ex->kindex[i] = -1;
-      fprintf(stderr, "libtinynv: kernel profile on: every descriptor releases the engine's clock into a slot of its own "
+      TINYNV_INFO("libtinynv: kernel profile on: every descriptor releases the engine's clock into a slot of its own "
                       "(%u slots); the first %d windows are not counted; the report is at teardown\n",
               (unsigned)TINYNV_KPROF_SLOTS, ex->kprof_skip);
     }
@@ -3072,7 +3168,7 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     return tinynv_fail("a copy staging buffer was allocated (gpu va %#llx, %llu bytes) but came back with no host "
                        "mapping, so nothing can be staged through it",
                        (unsigned long long)ex->stage[0].va, (unsigned long long)ex->stage[0].size);
-  fprintf(stderr, "libtinynv: two copy staging buffers ready on exec %p: gpu va %#llx and %#llx, %llu bytes each\n",
+  TINYNV_INFO("libtinynv: two copy staging buffers ready on exec %p: gpu va %#llx and %#llx, %llu bytes each\n",
           (void *)ex, (unsigned long long)ex->stage[0].va, (unsigned long long)ex->stage[1].va,
           (unsigned long long)ex->stage[0].size);
   for (int i = 0; i < 2; i++)
@@ -3086,7 +3182,7 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     // Naming what decided it, not just the knob. "(TINYNV_ARENA_DMA)" read as "you asked for this" on every line it
     // ever printed, which was true while it was opt-in and stopped being true the moment it became the default - and a
     // run started with no environment at all is exactly the run where that distinction is the thing being checked.
-    fprintf(stderr, "libtinynv: descriptors are delivered by the copy engine (%s), not written across the link by the "
+    TINYNV_INFO("libtinynv: descriptors are delivered by the copy engine (%s), not written across the link by the "
                     "processor; TINYNV_ARENA_DMA=0 goes back\n", why_dma);
 
   // Each engine is told which class it runs and, for the compute engine, where local and shared memory appear. Until
@@ -3116,7 +3212,7 @@ static int exec_init_common(tinynv_gpu_t *g, tinynv_rm_client_t *rm, tinynv_exec
     uint64_t n = ex->region[AR_DESC].size < ex->mirror.size ? ex->region[AR_DESC].size : ex->mirror.size;
     memset(ex->mirror.dma.va, 0, (size_t)n);
     if (tinynv_exec_copy(ex, ex->region[AR_DESC].mem.va, ex->mirror.va, n) || tinynv_exec_idle(ex)) return -1;
-    fprintf(stderr, "libtinynv: descriptor region zeroed at open (%llu MB), so the delta baseline is true on a warm card\n",
+    TINYNV_INFO("libtinynv: descriptor region zeroed at open (%llu MB), so the delta baseline is true on a warm card\n",
             (unsigned long long)(n >> 20));
   }
 
@@ -3150,8 +3246,12 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
     fprintf(stderr, "\n");
   }
   if (ex->graph_records)
-    fprintf(stderr, "libtinynv: %llu tokens recorded as resident chains, replayed %llu times under one announcement each\n",
+    TINYNV_INFO("libtinynv: %llu tokens recorded as resident chains, replayed %llu times under one announcement each\n",
             (unsigned long long)ex->graph_records, (unsigned long long)ex->graph_replays);
+  if (ex->graph_records)
+    TINYNV_INFO("libtinynv: recording arena %llu MB: %d recordings resident at the end, the largest %llu KB; %llu evicted, "
+            "%llu refused\n", (unsigned long long)(ex->garena.size >> 20), ex->glive_n, (unsigned long long)(ex->graph_big >> 10),
+            (unsigned long long)ex->graph_evictions, (unsigned long long)ex->graph_refusals);
   if (ex->profile && ex->graph_records) {
     fprintf(stderr, "libtinynv:   resident chains, engine clock, chain k's end minus chain k-1's (the hand-over plus the chain):");
     for (int k = 1; k < TINYNV_GRAPH_CHAINS; k++)
@@ -3161,17 +3261,17 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
   }
   if (ex->rec) { ex->rec->failed = 1; tinynv_graph_rec_t *r = ex->rec; ex->rec = NULL; tinynv_exec_graph_free(ex, r); }
   if (ex->nsubmit)
-    fprintf(stderr, "libtinynv: %llu batches submitted: %llu launch chains, %llu other compute batches, %llu copy-engine batches\n",
+    TINYNV_INFO("libtinynv: %llu batches submitted: %llu launch chains, %llu other compute batches, %llu copy-engine batches\n",
             (unsigned long long)ex->nsubmit, (unsigned long long)ex->nsubmit_kind[0], (unsigned long long)ex->nsubmit_kind[1],
             (unsigned long long)ex->nsubmit_kind[2]);
   if (ex->ka_launched)
-    fprintf(stderr, "libtinynv: keep-alive launched %llu times after a synchronisation; released %llu by the next chain's "
+    TINYNV_INFO("libtinynv: keep-alive launched %llu times after a synchronisation; released %llu by the next chain's "
                     "hand-over, %llu by a wait\n", (unsigned long long)ex->ka_launched,
             (unsigned long long)ex->ka_released_chain, (unsigned long long)ex->ka_released_wait);
   // One line, and only when it happened, because a wrap is a stall and a run that paid several wants to know without
   // having to have asked in advance.
   if (ex->wraps[AR_DESC] || ex->wraps[AR_CMD] || ex->seg_waits)
-    fprintf(stderr, "\ntinynv: scratch came round %llu times in the descriptor region and %llu in the command buffer; "
+    TINYNV_INFO("\ntinynv: scratch came round %llu times in the descriptor region and %llu in the command buffer; "
                     "%llu of the pieces reused were still in use, costing %.2f ms of waiting in total\n",
             (unsigned long long)ex->wraps[AR_DESC], (unsigned long long)ex->wraps[AR_CMD],
             (unsigned long long)ex->seg_waits, (double)ex->wrap_wait_ns / 1e6);
@@ -3180,10 +3280,10 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
   // those with a launch profile on. A count that only appears when you were already measuring cannot answer "was the
   // knob in effect", which is the one question it exists for.
   if (ex->hybrid_n)
-    fprintf(stderr, "libtinynv: %llu descriptor deliveries rode in the compute batch instead of crossing on the copy "
+    TINYNV_INFO("libtinynv: %llu descriptor deliveries rode in the compute batch instead of crossing on the copy "
                     "engine.\n", (unsigned long long)ex->hybrid_n);
   if (ex->delta_n || ex->delta_skip_n || ex->delta_full_n)
-    fprintf(stderr, "libtinynv: delta delivery patched %llu flushes (%llu patches, %llu bytes genuine, %llu bytes of "
+    TINYNV_INFO("libtinynv: delta delivery patched %llu flushes (%llu patches, %llu bytes genuine, %llu bytes of "
                     "pushbuffer with headers, %.1f KB a flush; %llu launches went as their one envelope), skipped %llu "
                     "with nothing changed, and %llu fell back full because the flush's patches did not fit the "
                     "budget.\n",
@@ -3193,10 +3293,10 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
             (unsigned long long)ex->delta_collapse_n, (unsigned long long)ex->delta_skip_n,
             (unsigned long long)ex->delta_full_n);
   if (ex->delta_rewind_n)
-    fprintf(stderr, "libtinynv: the descriptor region was started from the bottom at %llu standstills "
+    TINYNV_INFO("libtinynv: the descriptor region was started from the bottom at %llu standstills "
                     "(TINYNV_DELTA_REWIND).\n", (unsigned long long)ex->delta_rewind_n);
   if (ex->inline_n || ex->upload_ce_n)
-    fprintf(stderr, "libtinynv: %llu host-to-device copies rode in the pushbuffer (%llu bytes) and %llu went to the "
+    TINYNV_INFO("libtinynv: %llu host-to-device copies rode in the pushbuffer (%llu bytes) and %llu went to the "
                     "copy engine.\n           Held list (%u entries, %u bytes): %llu rode in a batch already going "
                     "out, %llu overflowed onto work\n           already pending, %llu overflowed with nothing pending "
                     "and cost a batch of their own.\n           Only the LAST number is the win being given back; a "
@@ -3206,7 +3306,7 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
             (unsigned long long)ex->inline_rode_flush_n, (unsigned long long)ex->inline_forced_n);
   if (ex->up_calls) {
     static const char *const edge[8] = {"<64K", "<256K", "<1M", "<4M", "<16M", "<64M", "<256M", ">=256M"};
-    fprintf(stderr, "libtinynv: bulk uploads: %llu calls in %llu chunks. The compute engine was BUSY for %llu of "
+    TINYNV_INFO("libtinynv: bulk uploads: %llu calls in %llu chunks. The compute engine was BUSY for %llu of "
                     "them and IDLE for %llu (%.1f%% busy), with %llu more during weight load (compute idle by "
                     "definition, not counted).\n           A copy can only be overlapped with compute that is in "
                     "flight, so the busy share is the ceiling on what a second copy channel could ever "
@@ -3218,8 +3318,8 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
             (unsigned long long)ex->up_load_chunks,
             ex->up_memcpy_s, ex->up_submit_s, ex->up_wait_s,
             ex->up_memcpy_s + ex->up_submit_s + ex->up_wait_s);
-    for (int i = 0; i < 8; i++) if (ex->up_hist[i]) fprintf(stderr, " %s=%llu", edge[i], (unsigned long long)ex->up_hist[i]);
-    fprintf(stderr, "\n           Staging buffers: the upload rotation waited on %llu of %llu claims; the four "
+    for (int i = 0; i < 8; i++) if (ex->up_hist[i]) TINYNV_INFO(" %s=%llu", edge[i], (unsigned long long)ex->up_hist[i]);
+    TINYNV_INFO("\n           Staging buffers: the upload rotation waited on %llu of %llu claims; the four "
                     "callers that share buffer 0\n           (download, zero, fill, kernel-download) waited on %llu "
                     "of %llu. A high second number is the cost of sharing.\n",
             (unsigned long long)ex->claim_up_blocked, (unsigned long long)ex->claim_up_n,
@@ -3228,22 +3328,22 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
 
   if (ex->profile && ex->prof_n[PROF_LAUNCH]) {
     uint64_t L = ex->prof_n[PROF_LAUNCH];
-    fprintf(stderr, "libtinynv: where the processor's time went, per launch, over %llu launches\n",
+    TINYNV_INFO("libtinynv: where the processor's time went, per launch, over %llu launches\n",
             (unsigned long long)L);
     for (int i = 0; i <= PROF_RING; i++)
-      fprintf(stderr, "libtinynv:   %-46s %7.2f us  (%llu calls)\n", PROF_NAME[i],
+      TINYNV_INFO("libtinynv:   %-46s %7.2f us  (%llu calls)\n", PROF_NAME[i],
               (double)ex->prof_ns[i] / 1e3 / (double)L, (unsigned long long)ex->prof_n[i]);
     // The two wait lines are per launch like everything above, so they can be added to the others and compared against
     // what a launch is actually allowed to cost. That comparison is the point: if building a launch is a fraction of
     // the budget and standing still is most of it, then no amount of faster submission changes the answer.
     for (int i = PROF_WAIT; i <= PROF_BLOCKED; i++)
-      fprintf(stderr, "libtinynv:   %-46s %7.2f us  (%llu calls)\n", PROF_NAME[i],
+      TINYNV_INFO("libtinynv:   %-46s %7.2f us  (%llu calls)\n", PROF_NAME[i],
               (double)ex->prof_ns[i] / 1e3 / (double)L, (unsigned long long)ex->prof_n[i]);
     double named = (double)(ex->prof_ns[PROF_FLUSH]);
     double rest_of_flush = named - (double)(ex->prof_ns[PROF_PUSH] + ex->prof_ns[PROF_SUBMIT] + ex->prof_ns[PROF_POLL] + ex->prof_ns[PROF_RING]);
-    fprintf(stderr, "libtinynv:   %-46s %7.2f us\n", "  of which everything else in a flush",
+    TINYNV_INFO("libtinynv:   %-46s %7.2f us\n", "  of which everything else in a flush",
             rest_of_flush / 1e3 / (double)L);
-    fprintf(stderr, "libtinynv:   %-46s %7.2f us\n", "building a launch, outside any flush",
+    TINYNV_INFO("libtinynv:   %-46s %7.2f us\n", "building a launch, outside any flush",
             (double)(ex->prof_ns[PROF_LAUNCH] - ex->prof_ns[PROF_FLUSH]) / 1e3 / (double)L);
     // And the summary that answers the question, stated as a share rather than left to be worked out. The host is
     // either the thing holding this up or it is not, and the two numbers that decide it are how much of a launch it
@@ -3251,15 +3351,15 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
     {
       double work = (double)ex->prof_ns[PROF_LAUNCH] / 1e3 / (double)L;
       double stopped = (double)ex->prof_ns[PROF_BLOCKED] / 1e3 / (double)L;
-      fprintf(stderr, "libtinynv:   so per launch the processor spends %.2f us building and %.2f us stopped waiting "
+      TINYNV_INFO("libtinynv:   so per launch the processor spends %.2f us building and %.2f us stopped waiting "
                       "for the engine;\n", work, stopped);
-      fprintf(stderr, "libtinynv:   %llu of %llu waits had to stand still, and everything above is host time - the rest "
+      TINYNV_INFO("libtinynv:   %llu of %llu waits had to stand still, and everything above is host time - the rest "
                       "of a launch is the engine working.\n",
               (unsigned long long)ex->prof_n[PROF_BLOCKED], (unsigned long long)ex->prof_n[PROF_WAIT]);
     }
     // The engine's own account of the refill, which is the only part of a synchronisation neither side was measuring.
     for (unsigned i = 0; i < ex->refill_raw_n; i++)
-      fprintf(stderr, "libtinynv:   refill %u raw: tail %llu  head %llu  (head-tail %lld ns)  report payload %llu, "
+      TINYNV_INFO("libtinynv:   refill %u raw: tail %llu  head %llu  (head-tail %lld ns)  report payload %llu, "
                       "timeline %llu, copy-end %llu, reached %llu, copy-start %llu%s\n", i,
               (unsigned long long)ex->refill_raw[i][0], (unsigned long long)ex->refill_raw[i][1],
               (long long)(ex->refill_raw[i][1] - ex->refill_raw[i][0]),
@@ -3270,28 +3370,28 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
                   ? "  (payload is the compute queue's last value)"
                   : "  (payload is NOT the compute queue's last value)");
     if (ex->refill_host_n)
-      fprintf(stderr, "libtinynv:   and on the host's own clock the same gap took %.1f us, of which %.1f us was inside "
+      TINYNV_INFO("libtinynv:   and on the host's own clock the same gap took %.1f us, of which %.1f us was inside "
                       "this driver\n            building launches - the rest is the caller between one token and the "
                       "next (%llu measured).\n",
               (double)ex->refill_host_ns / 1e3 / (double)ex->refill_host_n,
               (double)ex->refill_build_ns / 1e3 / (double)ex->refill_host_n,
               (unsigned long long)ex->refill_host_n);
     if (ex->refill_period_n)
-      fprintf(stderr, "libtinynv:   head to head, every refill: %.1f us across %llu - includes prefill and warm-up, "
+      TINYNV_INFO("libtinynv:   head to head, every refill: %.1f us across %llu - includes prefill and warm-up, "
                       "whose spacing is not a token.\n",
               (double)ex->refill_period_ns / 1e3 / (double)ex->refill_period_n,
               (unsigned long long)ex->refill_period_n);
     if (ex->refill_period_dec_n)
-      fprintf(stderr, "libtinynv:   head to head, DECODE ONLY: %.1f us across %llu - one token as the card times it, "
+      TINYNV_INFO("libtinynv:   head to head, DECODE ONLY: %.1f us across %llu - one token as the card times it, "
                       "and the number\n            to hold everything else against: it cannot be shrunk by moving a "
                       "stamp, which the intervals above can.\n",
               (double)ex->refill_period_dec_ns / 1e3 / (double)ex->refill_period_dec_n,
               (unsigned long long)ex->refill_period_dec_n);
     else if (ex->refill_period_n)
-      fprintf(stderr, "libtinynv:   (no decode-window periods: the run ended before refill %llu, so the line above is "
+      TINYNV_INFO("libtinynv:   (no decode-window periods: the run ended before refill %llu, so the line above is "
                       "all there is)\n", (unsigned long long)ex->refill_raw_from);
     if (ex->refill_copy_n)
-      fprintf(stderr, "libtinynv:   %.1f us of that was the copy engine still working after the last kernel retired - "
+      TINYNV_INFO("libtinynv:   %.1f us of that was the copy engine still working after the last kernel retired - "
                       "the logits\n            going back to the host, which is work rather than latency (%llu "
                       "measured).\n",
               (double)ex->refill_copy_ns / 1e3 / (double)ex->refill_copy_n,
@@ -3302,45 +3402,45 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
     // evidence about the copy engine's method throughput, and renamed because calling it the transfer made a 2 us
     // reading look like a measurement of a 993 KB copy. Timing the transfer needs a release that waits for it.
     if (ex->refill_cstart_n)
-      fprintf(stderr, "libtinynv:   of that, %.1f us before the copy engine reached the copy batch, then %.1f us to "
+      TINYNV_INFO("libtinynv:   of that, %.1f us before the copy engine reached the copy batch, then %.1f us to "
                       "the next stamp\n            (NOT the transfer: nothing here waits for it) (%llu measured).\n",
               (double)ex->refill_cwait_ns / 1e3 / (double)ex->refill_cstart_n,
               (double)ex->refill_crun_ns / 1e3 / (double)ex->refill_cstart_n,
               (unsigned long long)ex->refill_cstart_n);
     if (ex->refill_reach_n)
-      fprintf(stderr, "libtinynv:   of which %.1f us before the engine reached the batch and %.1f us with the batch "
+      TINYNV_INFO("libtinynv:   of which %.1f us before the engine reached the batch and %.1f us with the batch "
                       "reached but\n            held at its acquire - the copy engine delivering this batch's "
                       "descriptors (%llu measured).\n",
               (double)ex->refill_reach_ns / 1e3 / (double)ex->refill_reach_n,
               (double)ex->refill_acq_ns / 1e3 / (double)ex->refill_reach_n,
               (unsigned long long)ex->refill_reach_n);
     if (ex->refill_submit_n)
-      fprintf(stderr, "libtinynv:   and %.1f us had passed when that batch was actually handed over, so the engine took "
+      TINYNV_INFO("libtinynv:   and %.1f us had passed when that batch was actually handed over, so the engine took "
                       "the\n            remaining %.1f us to start work already on its ring (%llu measured).\n",
               (double)ex->refill_submit_ns / 1e3 / (double)ex->refill_submit_n,
               (double)ex->refill_ns / 1e3 / (double)(ex->refill_n ? ex->refill_n : 1) -
                   (double)ex->refill_submit_ns / 1e3 / (double)ex->refill_submit_n,
               (unsigned long long)ex->refill_submit_n);
     if (ex->refill_asked)
-      fprintf(stderr, "libtinynv:   %llu stalls asked to be measured, %llu got a head timestamp, %llu were paired - so "
+      TINYNV_INFO("libtinynv:   %llu stalls asked to be measured, %llu got a head timestamp, %llu were paired - so "
                       "the average below\n            is over that last group, not over every stall.\n",
               (unsigned long long)ex->refill_asked, (unsigned long long)ex->refill_armed_n,
               (unsigned long long)(ex->refill_n + ex->refill_bad));
     if (ex->refill_stuck)
-      fprintf(stderr, "libtinynv:   the tail timestamp did not advance on %llu refills - the report being read is not "
+      TINYNV_INFO("libtinynv:   the tail timestamp did not advance on %llu refills - the report being read is not "
                       "the one\n            the finished work wrote, so nothing below is a measurement of idleness.\n",
               (unsigned long long)ex->refill_stuck);
     if (ex->refill_bad)
-      fprintf(stderr, "libtinynv:   %llu refill measurements were discarded as not physical (zero, or over 100 ms). If "
+      TINYNV_INFO("libtinynv:   %llu refill measurements were discarded as not physical (zero, or over 100 ms). If "
                       "that is most\n            of them the two timestamps are not on the same clock and the average "
                       "below means nothing.\n", (unsigned long long)ex->refill_bad);
     if (ex->refill_n)
-      fprintf(stderr, "libtinynv:   the engine sat idle %.1f us on average across %llu refills (worst %.1f us), which "
+      TINYNV_INFO("libtinynv:   the engine sat idle %.1f us on average across %llu refills (worst %.1f us), which "
                       "is its own clock\n            between finishing a batch and starting the one the host built "
                       "after standing still.\n",
               (double)ex->refill_ns / 1e3 / (double)ex->refill_n, (unsigned long long)ex->refill_n,
               (double)ex->refill_max_ns / 1e3);
-    fprintf(stderr, "libtinynv: the profile costs two clock reads per phase and about 1%% of a launch; it is measuring\n"
+    TINYNV_INFO("libtinynv: the profile costs two clock reads per phase and about 1%% of a launch; it is measuring\n"
                     "libtinynv: itself as well as the driver, so read the shares rather than the absolute total.\n");
   }
   exec_free_buf(ex, &ex->slm);
@@ -3353,7 +3453,7 @@ void tinynv_exec_fini(tinynv_exec_t *ex) {
   }
   exec_free_buf(ex, &ex->sem);
   if (ex->kring.size) exec_free_buf(ex, &ex->kring);
-  for (int i = 0; i < ex->graph_pool_n; i++) { exec_free_buf(ex, &ex->graph_pool[i].mem); exec_free_buf(ex, &ex->graph_pool[i].mirror); }
+  if (ex->garena.size) { exec_free_buf(ex, &ex->garena.mem); exec_free_buf(ex, &ex->garena.mirror); }
   if (ex->ka_flag.size) exec_free_buf(ex, &ex->ka_flag);
   free(ex->kslot);
   free(ex->krow);

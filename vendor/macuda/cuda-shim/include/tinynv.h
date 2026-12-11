@@ -172,7 +172,16 @@ tinynv_status_t tinynv_set_keepalive_kernel(tinynv_device_t, tinynv_kernel_t);
 // the launch nodes. begin answers TINYNV_ERR_UNSUPPORTED when the driver will not record (the knob is off, the null
 // device, a chain shape a recording cannot rely on): the caller then replays launch by launch.
 typedef struct tinynv_graph *tinynv_graph_t;
+// TINYNV_DEBUG=1: the start-up settings, kernel placements, per-capture notes and the exit statistics are printed.
+// Off (the default), only what went wrong is: errors, refusals, stall reports, faults.
+int tinynv_debug(void);
+#define TINYNV_INFO(...) do { if (tinynv_debug()) fprintf(stderr, __VA_ARGS__); } while (0)
 tinynv_status_t tinynv_graph_begin(tinynv_stream_t);
+// begin with the caller's estimate of the recording's size in bytes (0: the driver guesses from earlier recordings).
+// Recordings share one arena (TINYNV_GRAPH_ARENA_MB); one that finds no room evicts the least recently replayed.
+tinynv_status_t tinynv_graph_begin_hint(tinynv_stream_t, uint64_t bytes);
+// An evicted recording cannot be launched: the caller frees it and records the token again.
+int tinynv_graph_evicted(tinynv_graph_t);
 tinynv_status_t tinynv_graph_end(tinynv_stream_t, tinynv_graph_t *out);
 tinynv_status_t tinynv_graph_launch(tinynv_stream_t, tinynv_graph_t);
 void tinynv_graph_free(tinynv_stream_t, tinynv_graph_t);

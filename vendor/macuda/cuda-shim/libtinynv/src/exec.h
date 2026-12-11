@@ -83,9 +83,15 @@ typedef struct {
 #define TINYNV_GRAPH_CHAINS 128
 typedef struct { uint64_t head_va, tail_va; uint8_t *head_host; tinynv_qmd_t tail_qmd; uint32_t n; } tinynv_graph_chain_t;
 typedef struct tinynv_graph_rec {
-  tinynv_vmap_t mem;       // video memory: what the engine reads on every replay
-  tinynv_vmap_t mirror;    // host memory the engine can read: built here, copied across once when sealed
+  // A recording is a range of the exec's recording arena (garena): [base, base + size) while it is recorded, trimmed to
+  // what it used when sealed. va: that range in video memory, what the engine reads on every replay. host / host_va:
+  // the same range of the host mirror, where it is built and from where the copy engine carries it across once.
+  uint64_t base, va, host_va;
+  uint8_t *host;
   uint64_t size, used;
+  uint64_t last_use;       // the exec's replay tick at its last replay (least recently used goes first)
+  uint64_t last_at;        // the timeline value its last replay's last chain releases: past it, the engine is done with it
+  int evicted;             // its range was given to another recording: the caller records it again
   uint8_t *prev_host;      // the previous descriptor of the chain being recorded, to write its link into
   tinynv_qmd_t prev_qmd;
   tinynv_graph_chain_t chains[TINYNV_GRAPH_CHAINS];
@@ -418,10 +424,18 @@ typedef struct {
   int graph_last_n;
   uint64_t graph_chain_ns[TINYNV_GRAPH_CHAINS], graph_chain_n[TINYNV_GRAPH_CHAINS];
   tinynv_graph_rec_t *rec;      // the token being recorded, while one is
-  // Regions of recordings that were let go, kept for the next recording: mapping 16 MB of host memory for the engine
-  // and the same of video memory costs tens of milliseconds, which a bench that re-captures every run paid five times.
-  struct { tinynv_vmap_t mem, mirror; } graph_pool[4];
-  int graph_pool_n;
+  // The recording arena: one region of video memory and its host mirror (TINYNV_GRAPH_ARENA_MB, 16 by default), mapped
+  // once, that every recording takes a range of. Each used to map 16 MB of each for itself, whatever it held (QEngine's
+  // decode token ~1.5 MB, its draft token ~0.1 MB), and a session's hundred-odd recordings ran the card and the fw-server's
+  // DMA quota out. A recording that finds no room takes the range of the least recently replayed ones (evicted: their
+  // caller records them again on their next replay).
+  struct { tinynv_vmap_t mem, mirror; uint64_t size; int failed; } garena;
+  tinynv_graph_rec_t *glive[256];   // sealed recordings holding a range, by base
+  int glive_n;
+  // TINYNV_GRAPH_RESIDENT_MAX: at most this many sealed recordings live at once (-1: no cap; past it the least recently
+  // replayed one is evicted). TINYNV_GRAPH_EVICT=0: refuse a recording instead of evicting (the refusal path, on purpose).
+  int graph_max, graph_live, graph_evict;
+  uint64_t graph_tick, graph_big, graph_evictions, graph_refusals;
   uint64_t graph_records, graph_replays;
   int torn_down;                // set by the owner before the card is put down: recordings freed after that touch nothing
   int keepalive;                // asked for (TINYNV_KEEPALIVE)
@@ -518,7 +532,8 @@ int tinynv_exec_dtod_via_compute(const char *e);
 int tinynv_exec_graph_resident(const char *e);
 // Record a token (1 = the driver will not record: the knob is off or the chain shape is wrong), seal and run it
 // once, run it again, let it go.
-int tinynv_exec_graph_begin(tinynv_exec_t *ex);
+int tinynv_exec_graph_begin(tinynv_exec_t *ex, uint64_t hint);
+int tinynv_exec_graph_evicted(const tinynv_graph_rec_t *r);
 int tinynv_exec_graph_end(tinynv_exec_t *ex, tinynv_graph_rec_t **out);
 int tinynv_exec_graph_launch(tinynv_exec_t *ex, tinynv_graph_rec_t *r);
 void tinynv_exec_graph_free(tinynv_exec_t *ex, tinynv_graph_rec_t *r);

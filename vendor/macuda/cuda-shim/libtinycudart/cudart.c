@@ -624,7 +624,7 @@ cudaError_t cudaGetDeviceCount(int *n){
   }
   static int summarized; // registration runs before main; this is the first runtime call ggml makes afterwards
   if (!summarized++) {
-    fprintf(stderr,"[tinycudart] %d modules loaded, %d kernels registered, %d resolved (%d exact, %d by internal-linkage rename, %d by demangled match), %d absent from their module\n",
+    TINYNV_INFO("[tinycudart] %d modules loaded, %d kernels registered, %d resolved (%d exact, %d by internal-linkage rename, %d by demangled match), %d absent from their module\n",
             g_modules, g_kernels_total, g_resolved_total, g_resolved_total-g_renamed_total-g_matched_total, g_renamed_total, g_matched_total, g_kernels_total-g_resolved_total);
     if (init_prof_on()) {
       double tot_ms = g_prof_t0 ? (tinycudart_now_ns() - g_prof_t0) / 1e6 : 0.0;
