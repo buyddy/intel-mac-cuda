@@ -2022,7 +2022,13 @@ int tinynv_exec_idle(tinynv_exec_t *ex) {
 // drift, and the failure mode of drift is a synchronise that returns while a kernel is still running - a wrong answer
 // with no symptom at the place it was caused. Everything that requires completion sets the flag at the point it is
 // submitted; only an inline upload does not, because its bytes travel in the command stream.
-int tinynv_exec_needs_wait(const tinynv_exec_t *ex) { return ex->needs_wait; }
+//
+// Launches still in the chain count too. They have not been submitted, so they have not set the flag, and a
+// synchronise that only hands them over returns while they have not even started. Nothing could see that while a
+// kernel's results reached the host only through a copy, which waits for itself; a kernel that writes mapped host
+// memory is read by the host right after the synchronise. PolyStrata's DFlash2 drafter does exactly that, and read the
+// guesses of the step before: 33% of its drafts accepted in place of 83%, decode 140 tok/s in place of 237.
+int tinynv_exec_needs_wait(const tinynv_exec_t *ex) { return ex->needs_wait || ex->nchain > 0; }
 
 int tinynv_exec_copy(tinynv_exec_t *ex, uint64_t dst_va, uint64_t src_va, uint64_t bytes) {
   if (!bytes) return 0;

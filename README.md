@@ -81,6 +81,10 @@ Measured on one internal RTX 3090 with its board power limit lowered to **300 W*
   caller's pointer keeps working. The GPU address differs from the host one, so
   `cudaDevAttrCanUseHostPointerForRegisteredMem` reports 0. QEngine keeps its 970 MiB embedding table, its
   128 MB exchange buffer and its drafter's row requests in such memory.
+  `cudaStreamSynchronize` and `cudaStreamQuery` wait for launches still being chained (driver kit 0.2.6). Before,
+  they only handed those over, so the host could read mapped memory a kernel had not written yet; PolyStrata's
+  DFlash2 drafter read the step before's guesses and decoded at 140 tok/s in place of 235. Card test:
+  `make build/shim/mapped_sync_card` in `vendor/macuda/cuda-shim`.
 - **A larger pinned-memory quota.** Firmware server 1.4.1 adds `--client-dma-mib`, the pinned host memory one job
   may hold (default 1024 MiB, was a fixed 512 MiB). QEmac's standard setup uses 2560.
   [Startup options](docs/kext-install.md#set-startup-options)

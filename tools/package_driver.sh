@@ -48,7 +48,7 @@ rsync -a --exclude '.git' --exclude '.DS_Store' --exclude '/llama.cpp' --exclude
   --include '/cuda-shim/libtinynv/tools/tinynv_smi.c' --exclude '/cuda-shim/libtinynv/tools/*' \
   --include '/cuda-shim/test/cublas_contract.c' --include '/cuda-shim/test/link_smoke.c' \
   --include '/cuda-shim/test/splitk_dispatch.c' --include '/cuda-shim/test/splitk_card.c' \
-  --include '/cuda-shim/test/vmm_card.c' --exclude '/cuda-shim/test/*' \
+  --include '/cuda-shim/test/vmm_card.c' --include '/cuda-shim/test/mapped_sync_card.c' --exclude '/cuda-shim/test/*' \
   --include '/cuda-shim/build/*.sh' --include '/cuda-shim/build/tinycc' \
   --include '/cuda-shim/build/mc-defaults.c' --exclude '/cuda-shim/build/*' \
   --exclude '*.o' --exclude '*.a' --exclude '*.so' --exclude '*.dylib' --exclude '*.dSYM' \

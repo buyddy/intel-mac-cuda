@@ -94,6 +94,9 @@ $(BUILD)/splitk_dispatch: test/splitk_dispatch.c $(CUDART) $(CUBLAS) $(NV_LIB)
 # virtual memory management (cuMem*) ON THE CARD: a probe needing tinygpu-fw-server 1.5.0+, never run by make test
 $(BUILD)/vmm_card: test/vmm_card.c $(CUDART) $(CUBLAS) $(NV_LIB)
 	$(CC) $(CFLAGS) -I$(CUDA_INC) $< $(CUDART) $(CUBLAS) $(NV_LIB) $(DEMANGLE) -lc++ -o $@
+# a kernel's writes to mapped host memory are there when a synchronise returns, ON THE CARD; never run by make test
+$(BUILD)/mapped_sync_card: test/mapped_sync_card.c $(CUDART) $(CUBLAS) $(NV_LIB)
+	$(CC) $(CFLAGS) -I$(CUDA_INC) $< $(CUDART) $(CUBLAS) $(NV_LIB) $(DEMANGLE) -lc++ -o $@
 # the split-K kernel ON THE CARD through libtinynv (D's gate S1 on prereg b79fb72f); a probe, run by nv_shim_step.sh, never by make test
 $(BUILD)/splitk_card: test/splitk_card.c $(NV_LIB)
 	$(CC) $(CFLAGS) $< $(NV_LIB) -o $@
