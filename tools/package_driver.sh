@@ -22,6 +22,9 @@ BUILD="$work" sh driver/fw-server/build.sh
 
 mkdir -p "$kit/firmware-server/bin" "$kit/firmware-server/launchd" "$kit/SwiftBar" \
   "$kit/macuda/tools"
+install -m 755 tools/tinygpu-smi "$kit/"
+mkdir -p "$kit/tinygpu_smi"
+install -m 644 tools/tinygpu_smi/*.py "$kit/tinygpu_smi/"
 install -m 755 tools/Swiftbar/nv.5s.sh "$kit/SwiftBar/"
 cp -R "$work/kext/build/TinyGPUCompat.kext" "$kit/"
 cp "$work/fw-server/tinygpu-fw-server" "$kit/firmware-server/bin/"

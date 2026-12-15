@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Monitor TinyGPU devices on Intel macOS. No NVML or third-party packages required."""
+import argparse
+from contextlib import nullcontext
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+from tinygpu_smi.backend import Monitor, SERVER, driver_version, optional, run
+from tinygpu_smi.report import APP_FIELDS, FIELDS, GROUPS, details, summary, write_csv
+from tinygpu_smi.stream import DEVICE, PROCESS, stream
+
+
+def positive(text):
+    value = int(text)
+    if not 1 <= value <= 2147483647:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return value
+
+
+def columns(text, table, parser):
+    fields = [key.strip() for key in text.split(",")]
+    for key in fields:
+        if key not in table:
+            parser.error(f"unknown field {key!r} (see --help-query-gpu or --help-query-compute-apps)")
+    return fields
+
+
+def parse_args(argv):
+    mode = argv[0] if argv and argv[0] in ("dmon", "pmon") else None
+    desc = {"dmon": "Sample device counters.", "pmon": "Sample compute processes."}
+    parser = argparse.ArgumentParser(prog="tinygpu-smi" + (" " + mode if mode else ""),
+                                     description=desc.get(mode, __doc__), allow_abbrev=False,
+                                     epilog=None if mode else "Streaming commands: dmon -h, pmon -h")
+    parser.add_argument("-i", "--id", metavar="ID", help="CUDA indices or PCI bus IDs, comma-separated")
+    parser.add_argument("-f", "--filename", help="write output to a file")
+    parser.add_argument("--format", help="csv[,noheader][,nounits]")
+    if mode:
+        parser.add_argument("-d", "--delay", type=positive, default=1, help="seconds between samples")
+        parser.add_argument("-c", "--count", type=positive, help="number of samples")
+        groups = DEVICE if mode == "dmon" else PROCESS
+        help_text = " ".join(k + "=" + ",".join(f[0] for f in v) for k, v in groups.items())
+        parser.add_argument("-s", "--select", default="puc" if mode == "dmon" else "u", help=help_text)
+        parser.add_argument("-o", "--options", default="", help="D for date, T for time, or DT")
+        parser.set_defaults(mode=mode, fields=[], apps=False, power_limit=None, groups=[],
+                            version=False, raw=False, list_gpus=False, query=False, json=False)
+        args = parser.parse_args(argv[1:])
+        if not args.select or set(args.select) - groups.keys() or set(args.options) - set("DT"):
+            parser.error("unsupported metric group or timestamp option (see -h)")
+        args.interval = args.delay
+    else:
+        views = parser.add_mutually_exclusive_group()
+        views.add_argument("-L", "--list-gpus", action="store_true", help="list devices")
+        views.add_argument("-q", "--query", action="store_true", help="detailed report")
+        views.add_argument("--query-gpu", metavar="FIELDS", help="select device fields")
+        views.add_argument("--query-compute-apps", metavar="FIELDS", help="select per-process fields")
+        views.add_argument("--json", action="store_true", help="JSON array, one per sample")
+        views.add_argument("--raw", action="store_true", help="native firmware status")
+        views.add_argument("--version", action="store_true", help="print firmware server version")
+        views.add_argument("-pl", "--power-limit", metavar="WATTS",
+                           help="change one card's power limit (requires -i), or restore with default")
+        views.add_argument("--help-query-gpu", action="store_true")
+        views.add_argument("--help-query-compute-apps", action="store_true")
+        parser.add_argument("-x", "--xml-format", action="store_true", help="XML report with -q")
+        parser.add_argument("-d", "--display", help="with -q: " + ", ".join(GROUPS) + ", PROCESSES")
+        loop = parser.add_mutually_exclusive_group()
+        loop.add_argument("-l", "--loop", type=positive, nargs="?", const=5, metavar="SECONDS")
+        loop.add_argument("-lms", "--loop-ms", type=positive, metavar="MS")
+        args = parser.parse_args(argv)
+        args.mode = None
+        if args.help_query_gpu or args.help_query_compute_apps:
+            for field, (_, unit) in (FIELDS if args.help_query_gpu else APP_FIELDS).items():
+                print(field + (f" [{unit}]" if unit else ""))
+            parser.exit()
+        args.apps = args.query_compute_apps is not None
+        query = args.query_compute_apps if args.apps else args.query_gpu
+        args.fields = columns(query, APP_FIELDS if args.apps else FIELDS, parser) if query is not None else []
+        args.interval = args.loop_ms / 1000 if args.loop_ms else args.loop
+        args.count = None if args.interval else 1
+        if (args.xml_format or args.display is not None) and not args.query:
+            parser.error("-x and -d require -q")
+        if args.xml_format and (args.display is not None or args.interval):
+            parser.error("XML requires one unfiltered sample")
+        groups = list(GROUPS) + ["PROCESSES"]
+        args.groups = groups if args.display is None else [g.strip().upper() for g in args.display.split(",")]
+        if set(args.groups) - set(groups):
+            parser.error("unsupported display group (see -h)")
+        if args.format is not None and not args.fields:
+            parser.error("--format requires a selective query")
+        if args.list_gpus and args.id is not None:
+            parser.error("-L lists every card")
+    args.ids = []
+    if args.id is not None:
+        for value in args.id.upper().split(","):
+            if re.fullmatch(r"[0-9]{1,2}", value):
+                value = int(value)
+            elif re.fullmatch(r"(?:0{4,8}:)?[0-9A-F]{2}:[0-9A-F]{2}[.][0-7]", value):
+                value = "00000000:" + value[-7:]
+            else:
+                parser.error("-i expects CUDA indices or PCI addresses (e.g. 01:00.0)")
+            if value not in args.ids:
+                args.ids.append(value)
+    fmt = args.format.split(",") if args.format is not None else []
+    if fmt and (fmt[0] != "csv" or set(fmt[1:]) - {"noheader", "nounits", "nounit"}):
+        parser.error("expected csv[,noheader][,nounits]")
+    args.csv = bool(fmt)
+    args.header = "noheader" not in fmt
+    args.units = not {"nounits", "nounit"}.intersection(fmt)
+    if args.power_limit is not None:
+        if len(args.ids) != 1 or not isinstance(args.ids[0], int) or args.interval or args.filename is not None:
+            parser.error("-pl requires a single numeric -i index without loop or file output")
+        if not re.fullmatch(r"default|[1-9][0-9]{0,4}(\.[0-9]{1,3})?", args.power_limit):
+            parser.error("-pl expects positive watts or default")
+    args.by_bus = any(isinstance(idx, str) for idx in args.ids)
+    if args.by_bus and args.raw:
+        parser.error("--raw accepts numeric indices only")
+    if args.version and (args.interval or args.ids):
+        parser.error("--version does not accept a loop or device selection")
+    return args
+
+
+def select_cards(cards, ids):
+    if not ids:
+        return cards
+    by_id = {d["index"]: d for d in cards}
+    by_id.update((d["bus_id"], d) for d in cards if "bus_id" in d)
+    if not all(idx in by_id for idx in ids):
+        raise ValueError("requested GPU not found")
+    return list({by_id[idx]["index"]: by_id[idx] for idx in ids}.values())
+
+
+def render(args, out):
+    if args.power_limit is not None:
+        print(run(SERVER, "set", f"card{args.ids[0]}", "--power-limit", args.power_limit), end="", file=out)
+        return
+    if args.version:
+        print(run(SERVER, "--version"), end="", file=out)
+        return
+    monitor = Monitor(args.ids[0] if len(args.ids) == 1 and not args.by_bus else None)
+    table = not (args.mode or args.fields or args.query or args.list_gpus or args.raw or args.json)
+    fields = APP_FIELDS if args.apps else FIELDS
+    keys = {fields[name][0] for name in args.fields}
+    registry_keys = {"state", "session_seq", "client_connected",
+                     "name", "bus_id", "device_id", "compute_cap", "video_mhz", "display_active",
+                     "link_gen_current", "link_gen_max", "link_width_current", "link_width_max"}
+    metadata = args.by_bus or table or args.query or args.json or args.list_gpus or bool(keys & registry_keys)
+    processes = (table or args.apps or args.mode == "pmon" or args.json or
+                 (args.query and "PROCESSES" in args.groups))
+    driver = table or "driver_version" in keys or (args.query and "IDENTITY" in args.groups) or args.json
+    version = "N/A"
+    if table:
+        match = re.search(rb"tinygpu-fw-server ([0-9.]+)", optional(SERVER, "--version"))
+        if match:
+            version = match.group(1).decode()
+    iteration = 0
+    while True:
+        start = time.monotonic()
+        if args.raw:
+            for idx in args.ids or [None]:
+                tail = [] if idx is None else [f"card{idx}"]
+                print(run(SERVER, "status", *tail), end="", file=out)
+        else:
+            cards = select_cards(monitor.sample(metadata, processes), args.ids)
+            if driver:
+                for card in cards:
+                    card["driver_version"] = driver_version()
+            if processes and any(d["apps"] is None for d in cards) and (args.apps or args.mode == "pmon"):
+                raise ValueError("process information unavailable for this device")
+            if args.mode:
+                stream(out, cards, args, iteration == 0)
+            elif args.fields:
+                write_csv(out, cards, args.fields, args.apps, args.header and iteration == 0, args.units)
+            elif args.list_gpus:
+                for d in cards:
+                    print(f"GPU {d['index']}: {d['name']} (Bus-Id: {d.get('bus_id', 'N/A')})", file=out)
+            elif args.json:
+                print(json.dumps(cards), file=out)
+            elif args.query:
+                print(details(cards, args.groups, args.xml_format), file=out)
+            else:
+                if out.isatty() and args.interval:
+                    print("\033[H\033[J", end="", file=out)
+                width = shutil.get_terminal_size((89, 24)).columns
+                print(summary(cards, version, width), file=out)
+        out.flush()
+        iteration += 1
+        if iteration == args.count:
+            return
+        time.sleep(max(0, args.interval - (time.monotonic() - start)))
+
+
+if __name__ == "__main__":
+    try:
+        options = parse_args(sys.argv[1:])
+        with (open(options.filename, "w", encoding="utf-8", newline="") if options.filename
+              else nullcontext(sys.stdout)) as output:
+            render(options, output)
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+        sys.exit(f"tinygpu-smi: {exc}")
