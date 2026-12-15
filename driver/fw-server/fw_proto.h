@@ -32,6 +32,17 @@
 #define FW_RM_CAP_SYSMEM_IMPORT   (1ull << 7) /* RM_CMD_SYSMEM_EXPORT / RM_CMD_SYSMEM_IMPORT share host buffers between cards */
 #define FW_RM_CAP_VMM             (1ull << 8) /* RM_CMD_VA_RESERVE / VA_FREE / MEM_MAP / MEM_UNMAP (CUDA's cuMem* model) */
 
+/* Only the monitor socket advertises this optional request. No change to the HELLO layout. */
+#define FW_RM_CAP_CLIENTS         (1ull << 9)
+#define FW_RM_MAX_CLIENTS         8u
+
+typedef struct {
+  uint32_t pid;
+  uint32_t reserved;
+  uint64_t vram_bytes; /* physical client allocations, including BAR-visible VRAM */
+} fw_rm_client_info_t;
+_Static_assert(sizeof(fw_rm_client_info_t) == 16, "fw_rm_client_info_t size");
+
 /* RM_CMD_VRAM_ALLOC flags */
 #define FW_RM_VRAM_CONTIG   (1ull << 0)
 #define FW_RM_VRAM_CPU_VIS  (1ull << 1)
@@ -105,6 +116,7 @@ enum {
   RM_CMD_GSP_INFO      = 0x42, /* optional GSP-backend diagnostic info */
   RM_CMD_POWER_GET     = 0x43, /* query power/thermal/clocks and active power mode */
   RM_CMD_POWER_SET     = 0x44, /* set power mode or watt limit (a2 = FW_RM_POWER_SET_*) */
+  RM_CMD_CLIENTS       = 0x45, /* monitor only: zero or more fw_rm_client_info_t for this user */
   RM_CMD_VRAM_WRITE    = 0x50,
 };
 

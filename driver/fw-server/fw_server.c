@@ -216,7 +216,38 @@ static void mon_set_err(fw_rm_resp_t *resp, int err_neg, const char *msg, void *
   }
 }
 
-static fw_rm_resp_t monitor_request(fw_core_t *core, fw_conn_t *c, void *resp_buf) {
+#ifdef LOCAL_PEERPID
+/* The event loop owns the sessions. Take a snapshot between requests without
+ * querying the GPU or accepting a client-supplied PID. */
+static int client_snapshot(int monitor_fd, const fw_conn_t *clients, unsigned count,
+                           void *buf, uint32_t *bytes) {
+  uid_t uid;
+  gid_t gid;
+  if (getpeereid(monitor_fd, &uid, &gid) != 0) return FW_RM_ERR_ACCESS;
+  _Static_assert(FW_MAX_CLIENTS * sizeof(fw_rm_client_info_t) <= FW_REPLY_PAYLOAD, "client reply size");
+  for (unsigned i = 0; i < count; ++i) {
+    const fw_conn_t *c = &clients[i];
+    if (c->fd < 0 || !c->session.hello_done || c->session.bye_done) continue;
+    uid_t owner;
+    if (getpeereid(c->fd, &owner, &gid) != 0) return FW_RM_ERR_NODATA;
+    if (owner != uid) continue;
+    pid_t pid;
+    socklen_t len = sizeof(pid);
+    if (getsockopt(c->fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) ||
+        len != sizeof(pid) || pid <= 0) return FW_RM_ERR_NODATA;
+    fw_rm_client_info_t info = {
+      .pid = (uint32_t)pid,
+      .vram_bytes = c->session.vram_used + c->session.bar_used,
+    };
+    memcpy((uint8_t *)buf + *bytes, &info, sizeof(info));
+    *bytes += sizeof(info);
+  }
+  return FW_RM_OK;
+}
+#endif
+
+static fw_rm_resp_t monitor_request(fw_core_t *core, fw_conn_t *c, const fw_conn_t *clients,
+                                   void *resp_buf) {
   fw_rm_req_t req = c->req;
   fw_rm_resp_t resp = {0};
   if (req.magic != FW_RM_MAGIC ||
@@ -236,6 +267,9 @@ static fw_rm_resp_t monitor_request(fw_core_t *core, fw_conn_t *c, void *resp_bu
         if (rc != FW_RM_OK) {
           mon_set_err(&resp, rc, "GPU not ready", resp_buf, FW_REPLY_PAYLOAD);
         } else {
+#ifdef LOCAL_PEERPID
+          hr.caps_mask |= FW_RM_CAP_CLIENTS;
+#endif
           memcpy(resp_buf, &hr, sizeof(hr));
           resp.payload_len = sizeof(hr);
           c->proto_ver = (uint16_t)req.a0;
@@ -248,6 +282,12 @@ static fw_rm_resp_t monitor_request(fw_core_t *core, fw_conn_t *c, void *resp_bu
     case RM_CMD_BYE:
       resp.status = FW_RM_OK;
       break;
+#ifdef LOCAL_PEERPID
+    case RM_CMD_CLIENTS:
+      resp.status = client_snapshot(c->fd, clients, core->max_clients, resp_buf, &resp.payload_len);
+      if (resp.status != FW_RM_OK) resp.payload_len = 0;
+      break;
+#endif
     case RM_CMD_MEM_INFO: {
       fw_rm_mem_info_resp_t mi;
       int rc = fw_core_fill_mem_info(core, &mi);
@@ -321,7 +361,7 @@ static fw_rm_resp_t monitor_request(fw_core_t *core, fw_conn_t *c, void *resp_bu
   return resp;
 }
 
-static int service_connection(fw_core_t *core, fw_conn_t *c) {
+static int service_connection(fw_core_t *core, fw_conn_t *c, const fw_conn_t *clients) {
   if (c->reply_size) return flush_reply(c);
   int rc = receive_request(c);
   if (rc <= 0) return rc;
@@ -329,7 +369,7 @@ static int service_connection(fw_core_t *core, fw_conn_t *c) {
   void *resp_buf = c->reply + sizeof(resp);
   int posted = 0;
   if (c->monitor) {
-    resp = monitor_request(core, c, resp_buf);
+    resp = monitor_request(core, c, clients, resp_buf);
     c->close_after_reply = (c->req.cmd == RM_CMD_BYE);
   } else {
     c->session.recv_fd = c->recv_fd;
@@ -465,7 +505,7 @@ int fw_server_run(fw_core_t *core, int server_fd, int mon_fd, fw_ioreg_pub_t *io
     unsigned before = core->active_sessions;
     for (unsigned i = 0; i < conn_count && !core->recovery_pending && core->booted; i++) {
       if (!pfds[i + 2].revents) continue;
-      if (service_connection(core, &conns[i]) < 0 ||
+      if (service_connection(core, &conns[i], conns) < 0 ||
           (pfds[i + 2].revents & (POLLERR | POLLHUP | POLLNVAL))) {
         disconnect(&conns[i]);
       }

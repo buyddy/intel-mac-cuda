@@ -582,6 +582,13 @@ static int status_one(const fw_card_t *c, int json_out, int do_power_get) {
   fw_rm_gsp_info_resp_t gi;
   memset(&gi, 0, sizeof(gi));
   int have_gsp = 0;
+  fw_rm_client_info_t clients[FW_RM_MAX_CLIENTS];
+  int nclients = -1;
+  if (json_out && !do_power_get && (hr.caps_mask & FW_RM_CAP_CLIENTS) &&
+      rm_rpc(fd, RM_CMD_CLIENTS, 0, &resp, clients, sizeof(clients)) == 0 &&
+      resp.payload_len <= sizeof(clients) && resp.payload_len % sizeof(clients[0]) == 0) {
+    nclients = (int)(resp.payload_len / sizeof(clients[0]));
+  }
 
   if (!do_power_get) {
     if (rm_rpc(fd, RM_CMD_MEM_INFO, 0, &resp, &mi, sizeof(mi)) < 0 ||
@@ -671,6 +678,15 @@ static int status_one(const fw_card_t *c, int json_out, int do_power_get) {
              to_mib(pa_used), to_mib(mi.pa_free), to_mib(mi.pa_total),
              to_mib(mi.bar_vis_free), to_mib(mi.bar_vis_total),
              mi.dma_slots_in_use, mi.dma_slots_total, to_mib(mi.dma_pinned_bytes));
+      printf(",\"physical_mib\":%.1f,\"bar1_mib\":%.1f", to_mib(hr.vram_total), to_mib(hr.bar1_size));
+      if (nclients >= 0) {
+        printf(",\"clients\":[");
+        for (int i = 0; i < nclients; ++i) {
+          printf("%s{\"pid\":%u,\"vram_bytes\":%llu}", i ? "," : "", clients[i].pid,
+                 (unsigned long long)clients[i].vram_bytes);
+        }
+        printf("]");
+      }
       if (have_gsp) printf(",\"gsp_free_heap_mib\":%.1f", to_mib(gi.free_heap));
     }
     if (have_power_mode) {
@@ -683,8 +699,8 @@ static int status_one(const fw_card_t *c, int json_out, int do_power_get) {
     if (limit_ok) printf(",\"power_limit_w\":%.1f", power_lim_w);
     if (have_limits) print_limit_json(&pl);
     if (clk_ok) {
-      printf(",\"graphics_mhz\":%u,\"memory_mhz\":%u,\"sm_mhz\":%u",
-             sr.graphics_mhz, sr.memory_mhz, sr.sm_mhz);
+      printf(",\"graphics_mhz\":%u,\"memory_mhz\":%u,\"sm_mhz\":%u,\"video_mhz\":%u",
+             sr.graphics_mhz, sr.memory_mhz, sr.sm_mhz, sr.video_mhz);
     }
     if (pstate_ok) printf(",\"pstate\":%u", sr.pstate);
     if (util_ok) {
