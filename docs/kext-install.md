@@ -127,6 +127,45 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.intel-mac-cud
 
 Run `tinygpu-fw-server --help` for the full startup syntax. Running the binary with startup options starts a server.
 
+## Optional Terminal monitor
+
+From the extracted kit, run `./tinygpu-smi` with the firmware service running. From source, use
+`tools/tinygpu-smi`. Keep the `tinygpu_smi/` directory beside the executable. Python 3.7+ and
+the standard library are sufficient. The monitor looks for `tinygpu-fw-server` on your PATH,
+then in `/usr/local/bin`. It does not start a service or require NVML.
+
+```sh
+./tinygpu-smi -L                           # List cards and PCI addresses
+./tinygpu-smi -l 1                         # Refresh every second until Ctrl+C
+./tinygpu-smi -i 0 -q -d MEMORY,POWER      # Select report sections
+./tinygpu-smi -q -x -f report.xml          # Save a TinyGPU XML report
+./tinygpu-smi --json                       # One JSON array per sample
+./tinygpu-smi --raw                        # Native firmware status
+./tinygpu-smi dmon -s pucm -o DT -c 10     # Ten timestamped device samples
+./tinygpu-smi pmon -s m -c 5               # Five process memory samples
+./tinygpu-smi --query-gpu=index,name,temperature.gpu,memory.used,power.draw --format=csv
+./tinygpu-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv
+./tinygpu-smi -i 0 -lms 500 --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits
+```
+
+Use `--help-query-gpu` or `--help-query-compute-apps` for field names. Select one or more cards
+with `-i 0,1` or a PCI address such as `-i 01:00.0`. CSV prints a single header per run.
+Use `dmon -h` and `pmon -h` for metric groups. The summary fits terminals at least 80 columns wide.
+
+- The card name uses the PCI device ID when available and falls back to the firmware chip name.
+  `driver_version` refers to the loaded TinyGPUCompat kext. `memory.total` is the managed VRAM pool.
+- Process rows cover visible compute clients for the current user. With session data, memory
+  is summed per PID, including BAR-visible allocations. Device totals also reflect driver overhead
+  and use a different pool. With older services, the monitor matches Unix socket peers using
+  macOS `lsof`. Per-process memory remains unavailable. Lack of visibility differs from an empty list.
+- Missing counters show `N/A` in reports and `-` in streams. For example, device utilization
+  cannot be attributed to individual processes. NVIDIA-specific features such as MIG, ECC
+  management and persistence mode are unavailable. The XML format is specific to TinyGPU.
+
+Monitoring commands only read status. The explicit `-i N -pl WATTS` option changes one card's
+power limit through `tinygpu-fw-server set`. Use `-i N -pl default` to restore the board default.
+The service validates supported limits. Power changes require a single numeric index.
+
 ## Optional SwiftBar monitor
 
 Open SwiftBar and copy `SwiftBar/nv.5s.sh` from the extracted kit into the plugin folder you selected in SwiftBar. The menu bar shows GPU temperature and power draw every five seconds. Click it for VRAM usage, clocks, and firmware service status. When telemetry is unavailable, the plugin displays **NV card off**. To remove the monitor, delete `nv.5s.sh` from your SwiftBar plugin folder. [Get SwiftBar](https://github.com/swiftbar/SwiftBar#how-to-get-swiftbar)

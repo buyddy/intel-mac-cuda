@@ -178,6 +178,19 @@ tinygpu-fw-server --version                          # Firmware server version
 
 `status` only displays information. `set` changes power settings. Without a card name, both cover every card. `card0` is `CUDA0`, `card1` is `CUDA1`, and so on.
 
+### Monitor the GPU in Terminal
+
+Run `tools/tinygpu-smi` from this checkout or `./tinygpu-smi` from the extracted driver kit.
+The optional monitor uses Python 3.7+ and the running firmware service.
+
+```sh
+tools/tinygpu-smi -l 1                               # Refresh the table every second
+tools/tinygpu-smi dmon -s pucm -c 5                  # Sample power, utilization, clocks and memory
+tools/tinygpu-smi -i 0 --query-gpu=utilization.gpu,memory.used,power.draw --format=csv
+```
+
+See [monitor options and telemetry limits](docs/kext-install.md#optional-terminal-monitor).
+
 ### Set the power limit
 
 Firmware server 1.4.0 sets the board power limit in watts, like `nvidia-smi -pl`:
