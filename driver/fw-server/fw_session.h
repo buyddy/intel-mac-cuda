@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FW_MAX_CLIENTS 8u
+#define FW_MAX_CLIENTS FW_RM_MAX_CLIENTS
 #define FW_DEFAULT_CLIENTS 4u
 
 typedef struct {
